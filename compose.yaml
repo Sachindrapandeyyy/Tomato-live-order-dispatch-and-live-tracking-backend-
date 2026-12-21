@@ -1,0 +1,41 @@
+name: tomato
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_DB: tomato
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run npm run setup first}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./docker/init-test.sql:/docker-entrypoint-initdb.d/01-test.sql:ro
+    ports:
+      - "127.0.0.1:54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+  api:
+    build: .
+    init: true
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      DATABASE_URL: postgresql://tomato:${POSTGRES_PASSWORD}@postgres:5432/tomato
+      JWT_SECRET: ${JWT_SECRET:?Run npm run setup first}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:?Set a signing secret}
+      ENABLE_EVAL: ${ENABLE_EVAL:-false}
+      DISPATCH_WORKERS: ${DISPATCH_WORKERS:-4}
+      DISPATCH_RADIUS_M: ${DISPATCH_RADIUS_M:-5000}
+      SURGE_RADIUS_M: ${SURGE_RADIUS_M:-7500}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-1200}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SUPPORT_MODEL: ${SUPPORT_MODEL:-gpt-4.1-mini}
+volumes:
+  data:

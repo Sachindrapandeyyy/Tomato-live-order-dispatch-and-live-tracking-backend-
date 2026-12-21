@@ -1,0 +1,39 @@
+{
+  "name": "tomato-dispatch",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "demo": "node --env-file-if-exists=.env --import tsx scripts/demo.ts",
+    "dev": "node --env-file-if-exists=.env --import tsx --watch src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node --env-file-if-exists=.env dist/src/main.js",
+    "admin": "node --env-file-if-exists=.env dist/src/admin.js",
+    "simulate": "node --env-file-if-exists=.env --import tsx scripts/simulate.ts",
+    "test": "node --env-file-if-exists=.env --import tsx --test tests/*.test.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "check": "npm run lint && npm run build && npm test"
+  },
+  "dependencies": {
+    "@fastify/jwt": "^10.2.9",
+    "@fastify/rate-limit": "^10.3.0",
+    "@fastify/swagger": "^9.10.0",
+    "@fastify/swagger-ui": "^6.1.5",
+    "@fastify/type-provider-typebox": "^5.2.0",
+    "@sinclair/typebox": "^0.34.52",
+    "fastify": "^5.12.10",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^24.19.5",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.16",
+    "typescript": "5.9"
+  }
+}

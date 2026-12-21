@@ -1,0 +1,152 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
+
+import {
+  type Actor,
+  Conflict,
+  call,
+  type Offer,
+  type Order,
+  origin,
+  pay,
+  type Rider,
+  type Seed,
+  status,
+} from './client.js';
+
+const orderCount = Number(process.argv[2] ?? 200);
+const riderCount = Number(process.argv[3] ?? 100);
+assert.ok(Number.isInteger(orderCount) && orderCount >= 1 && orderCount <= 500);
+assert.ok(Number.isInteger(riderCount) && riderCount >= 1 && riderCount <= 500);
+const near = { lat: Number(process.env.SIM_LAT ?? 12.97), lng: Number(process.env.SIM_LNG ?? 77.59) };
+const started = Date.now();
+const deadline = started + 120000;
+const readyAt = new Map<string, number>();
+const owners = new Map<string, string>();
+const latency: number[] = [];
+let completed = 0;
+let peakLoad = 0;
+let pings = 0;
+let rejected = 0;
+
+async function parallel<T>(values: T[], fn: (item: T, index: number) => Promise<void>, limit = 20) {
+  const queue = values.entries();
+  await Promise.all(
+    Array.from({ length: Math.min(values.length, limit) }, async () => {
+      for (const [i, value] of queue) await fn(value, i);
+    }),
+  );
+}
+
+async function create(customer: Actor, restaurant: Actor, i: number) {
+  const order = await call<Order>(
+    'orders',
+    customer,
+    {
+      restaurant_id: restaurant.id,
+      total: 1000 + i,
+      delivery_location: { lat: near.lat + 0.01 * Math.sin(i), lng: near.lng + 0.01 * Math.cos(i) },
+    },
+    { 'Idempotency-Key': randomUUID() },
+  );
+  await pay(order);
+  await status(order.id, restaurant, 'ACCEPTED');
+  readyAt.set(order.id, Date.now());
+  await status(order.id, restaurant, 'READY');
+}
+
+async function drive(rider: Rider, i: number) {
+  const base = `riders/${rider.id}`;
+  const loads = new Map<string, number>();
+  let nextPing = 0;
+  while (completed < orderCount) {
+    assert.ok(Date.now() < deadline, `Timed out after ${completed} deliveries, ${owners.size} claims`);
+    if (Date.now() >= nextPing) {
+      const angle = i * 2.4 + (Date.now() - started) / 45000;
+      nextPing = Date.now() + 5000;
+      await call(`${base}/location`, rider, {
+        lat: near.lat + 0.002 * Math.sin(angle),
+        lng: near.lng + 0.002 * Math.cos(angle),
+      });
+      pings++;
+    }
+    for (const [id, due] of loads) {
+      if (due > Date.now()) continue;
+      const result = await status(id, rider, 'DELIVERED');
+      assert.equal(result.rider_id, rider.id);
+      assert.equal(result.status, 'DELIVERED');
+      loads.delete(id);
+      completed++;
+    }
+    if (loads.size < rider.capacity) {
+      const { offers } = await call<{ offers: Offer[] }>(`${base}/offers`, rider);
+      assert.ok(offers.length + loads.size <= rider.capacity, 'Over-reserved rider');
+      for (const { offer_id, order_id: id } of offers) {
+        const claim = () =>
+          call<Order>(`${base}/offers/${offer_id}/accept`, rider, {}).catch((err) => {
+            if (!(err instanceof Conflict)) throw err;
+            rejected++;
+            return null;
+          });
+        const results = (await Promise.all([claim(), claim()])).filter((x) => x !== null);
+        assert.equal(results.length, 1, 'Expected exactly one successful acceptance');
+        assert.equal(results[0]?.rider_id, rider.id);
+        assert.equal(results[0]?.id, id);
+        assert.ok(!owners.has(id), 'Duplicate assignment');
+        const ready = readyAt.get(id);
+        assert.ok(ready, 'Found unrelated offer. Use an isolated evaluation database.');
+        owners.set(id, rider.id);
+        latency.push(Date.now() - ready);
+        loads.set(id, Date.now() + 5000);
+        peakLoad = Math.max(peakLoad, loads.size);
+        assert.ok(loads.size <= rider.capacity, 'Capacity breached');
+        await status(id, rider, 'PICKED_UP');
+      }
+    }
+    await pause(400);
+  }
+}
+
+async function run() {
+  const seed = await call<Seed>('eval/actors', undefined, {
+    riders: riderCount,
+    restaurants: 10,
+    customers: orderCount,
+    near,
+    rider_capacity: 2,
+  });
+  console.log(`Running ${orderCount} orders with ${riderCount} moving riders at ${origin}`);
+  await Promise.all([
+    parallel(seed.customers, async (customer, i) => {
+      const restaurant = seed.restaurants[i % seed.restaurants.length];
+      assert.ok(restaurant);
+      await create(customer, restaurant, i);
+    }),
+    parallel(seed.riders, drive, riderCount),
+  ]);
+  assert.equal(owners.size, orderCount);
+  assert.equal(rejected, orderCount);
+  assert.equal(completed, orderCount);
+  latency.sort((a, b) => a - b);
+  console.log(
+    JSON.stringify(
+      {
+        delivered: completed,
+        unique_assignments: owners.size,
+        duplicate_accepts_rejected: rejected,
+        peak_load: peakLoad,
+        location_pings: pings,
+        elapsed_ms: Date.now() - started,
+        ready_to_accept_p50_ms: latency[Math.ceil(orderCount * 0.5) - 1],
+        ready_to_accept_p95_ms: latency[Math.ceil(orderCount * 0.95) - 1],
+      },
+      null,
+      2,
+    ),
+  );
+}
+run().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

@@ -1,0 +1,36 @@
+name: Backend checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: tomato
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: tomato_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tomato -d tomato_test"
+          --health-interval 3s --health-timeout 3s --health-retries 12
+    env:
+      TEST_DATABASE_URL: postgresql://tomato:ci-only@127.0.0.1:5432/tomato_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run setup
+      - run: docker compose config --quiet
+      - run: docker compose up --build --wait --wait-timeout 90
+      - run: npm run simulate -- 300 100
+      - if: always()
+        run: docker compose down
