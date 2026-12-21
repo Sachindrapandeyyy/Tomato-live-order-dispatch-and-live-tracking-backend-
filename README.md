@@ -63,7 +63,7 @@ One TypeScript service runs the API, worker loops and tracking gateway. PostgreS
 | Role checks, validation, errors and OpenAPI | [HTTP primitives](src/http.ts) · [Application](src/app.ts) |
 | Legal transitions and scoped reads | [Order service](src/orders/service.ts) · [Order view](src/orders/view.ts) |
 | Payment authenticity and deduplication | [Webhook](src/payments.ts) |
-| Offer production, acceptance and route planning | [Worker](src/dispatch/worker.ts) · [Riders](src/dispatch/riders.ts) · [Planner](src/dispatch/route.ts) |
+| Offer production, acceptance and route planning | [Worker](src/dispatch/worker.ts) · [Rider API](src/dispatch/riders.ts) · [Reservations and GPS](src/dispatch/service.ts) · [Planner](src/dispatch/route.ts) |
 | Tracking and evidence-based support | [SSE](src/tracking.ts) · [Support](src/support/routes.ts) |
 | Physical data constraints and migrations | [Schema](db/001_initial.sql) · [Active route query](db/002_route.sql) |
 
@@ -79,7 +79,7 @@ curl -s http://127.0.0.1:3000/api/eval/actors \
   -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}'
 ```
 
-The response has `riders: [{id, token, capacity}]`, `restaurants: [{id, token}]` and `customers: [{id, token}]`. Copy a token into **Authorize** in Swagger UI. Tokens last 24 hours. Riders start online at `near`, restaurants use it as pickup, and customers use it as the default drop-off. Send rider positions every five seconds. With `ENABLE_EVAL` disabled this endpoint is absent.
+The response has `riders: [{id, token, capacity}]`, `restaurants: [{id, token}]` and `customers: [{id, token}]`. Copy a token into **Authorize** in Swagger UI. Tokens last 24 hours. Evaluation riders start online at `near`, restaurants use it as pickup, and customers use it as the default drop-off. Send rider positions every five seconds. With `ENABLE_EVAL` disabled this endpoint is absent.
 
 ### Order lifecycle
 
@@ -135,7 +135,7 @@ curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   "http://127.0.0.1:3000/api/orders/$ORDER_ID/track"
 ```
 
-Each `data:` frame contains the same JSON snapshot as the order read. An initial snapshot arrives immediately. Committed changes trigger refreshes through `LISTEN/NOTIFY`. A 10-second heartbeat repairs missed updates and detects stale locations. A reconnect returns current state. Rapid updates may coalesce. Terminal states hide GPS and close the stream.
+Each `data:` frame contains the same JSON snapshot as the order read. An initial snapshot arrives immediately. Committed changes trigger refreshes through `LISTEN/NOTIFY`. The stream schedules a fresh read at the GPS expiry deadline and closes at JWT expiry. A 10-second heartbeat repairs missed updates. A reconnect returns current state. Rapid updates may coalesce. Terminal states hide GPS and close the stream.
 
 ETA follows the rider's planned stops with a 1.25 street-distance factor, an assumed speed of 18 km/h, 90 seconds per pickup and 30 seconds per handoff. It is `null` without a fresh assigned rider, zero on delivery and `null` on cancellation. The planner evaluates all legal sequences for two orders. Larger loads use the nearest legal next stop.
 
@@ -147,19 +147,22 @@ Support routes questions to `track_order` or `explain_delay`. A small local inte
 
 **Why can a rider never exceed capacity?** Each rider owns numbered slots. A foreign key and a check constraint bind the slot number to the rider's configured capacity. Offers must reference a real slot. Acceptance keeps that slot occupied. Expiry, cancellation and delivery release it transactionally.
 
-**What happens at 30 seconds?** The job's next due time is the offer deadline. Acceptance locks the order and checks `expires_at > clock_timestamp()` in PostgreSQL. At or after expiry it returns `409`, even if the worker has been stopped. The next worker expires the reservation and tries another rider. A 60-second per-order cooldown avoids immediately repeating an unanswered offer. Empty searches back off from 250 ms to two seconds.
+**What happens at 30 seconds?** The job's next due time is the offer deadline. Acceptance locks the order and checks `expires_at > clock_timestamp()` in PostgreSQL. At or after expiry it returns `409`, even if the worker has been stopped. The next worker expires the reservation and tries another rider. Untried eligible riders take priority, nearest first. If everyone has already been tried, the oldest timeout goes first, subject to a 60-second per-order cooldown. Empty searches back off from 250 ms to two seconds.
 
-**How do location writes scale?** One upsert replaces each rider's latest point and receipt time. The table grows with riders, independent of ping count. A GiST bounding-box filter narrows the candidate set before exact spherical distance and a 60-second freshness filter. The normal search radius is 5 km. With at least 25 due jobs, it expands to 7.5 km. Both radii are configurable. The service sends notifications only for the rider's active orders.
+**How do location writes scale?** One upsert replaces each rider's latest point and receipt time. It compares database statement start times so a lock wait cannot turn an older write into a newer ping. Admin-provisioned riders become eligible only after their first ping. Offline riders see an empty inbox until they send a fresh ping. The table grows with riders, independent of ping count. A GiST bounding-box filter narrows the candidate set before exact spherical distance and a 60-second freshness filter. The normal search radius is 5 km. With at least 25 due jobs, it expands to 7.5 km. Both radii are configurable. The service sends notifications only for the rider's active orders.
 
 ## Tests and load results
 
 ```sh
 npm run check
+npm run test:replicas
 npm run simulate
 npm run simulate -- 300 100
 ```
 
-`check` runs Biome, strict TypeScript compilation and 17 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, access checks, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub.
+`check` runs Biome, strict TypeScript compilation and 29 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, access checks, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub.
+
+`npm run test:replicas` runs the [cross-process test](tests/replicas.ts) in a fresh test schema. A loopback proxy alternates requests across two independent API processes, each with six workers. The test runs the SSE demo and two bursts of 300 and 200 orders. It checks 501 deliveries against their completed offers, rider IDs, payments and status history and verifies the queue is empty. It needs no running application or public endpoint.
 
 One local Windows run with Node 24, PostgreSQL 17, four workers and capacity two produced the following results.
 

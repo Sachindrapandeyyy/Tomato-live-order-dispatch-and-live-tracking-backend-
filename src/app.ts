@@ -7,7 +7,6 @@ import type { Pool } from 'pg';
 import { actors } from './actors.js';
 import type { Config } from './config.js';
 import { riders } from './dispatch/riders.js';
-import { routes } from './dispatch/route.js';
 import { startWorkers } from './dispatch/worker.js';
 import { ApiError, typed } from './http.js';
 import { orders } from './orders/routes.js';
@@ -27,7 +26,11 @@ export async function build(config: Config, pool: Pool, logging = false) {
   api.setErrorHandler((err, req, reply) => {
     const error = err as { statusCode?: number; validation?: unknown; message?: string };
     const status =
-      error.statusCode && error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500;
+      err instanceof ApiError
+        ? err.statusCode
+        : error.statusCode && error.statusCode >= 400 && error.statusCode < 500
+          ? error.statusCode
+          : 500;
     if (status === 500) req.log.error({ err }, 'Request failed');
     const code =
       err instanceof ApiError
@@ -69,15 +72,21 @@ export async function build(config: Config, pool: Pool, logging = false) {
     },
   });
   await api.register(swaggerUI, { routePrefix: '/docs', staticCSP: true });
-  api.get('/health/live', { schema: { hide: true } }, async () => ({ ok: true }));
-  api.get('/health/ready', { schema: { hide: true } }, async () => {
-    await pool.query('SELECT 1');
-    return { ok: true };
+  api.get('/health/live', { config: { rateLimit: false }, schema: { hide: true } }, async () => ({
+    ok: true,
+  }));
+  api.get('/health/ready', { config: { rateLimit: false }, schema: { hide: true } }, async (req) => {
+    try {
+      await pool.query('SELECT 1');
+      return { ok: true };
+    } catch (err) {
+      req.log.warn({ err }, 'Readiness probe failed');
+      throw new ApiError(503, 'NOT_READY', 'Database unavailable');
+    }
   });
   actors(api, pool, config.evaluation);
   orders(api, pool);
   riders(api, pool);
-  routes(api, pool);
   support(api, pool, config);
   await api.register(async (scoped) => payments(typed(scoped), pool, config.webhookSecret));
   await tracking(api, pool, config.url);

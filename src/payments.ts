@@ -38,7 +38,7 @@ export function payments(api: Api, pool: Pool, secret: string) {
           'x-signature': Type.String({ description: 't=unix-seconds,v1=hex-hmac-sha256' }),
         }),
         body: object({
-          id: Type.String({ minLength: 1, maxLength: 160 }),
+          id: Type.String({ minLength: 1, maxLength: 160, pattern: '^[^\\s\\u0000-\\u001f\\u007f]+$' }),
           type: Type.Literal('payment.succeeded'),
           data: object({ order_id: id, amount: money }),
         }),

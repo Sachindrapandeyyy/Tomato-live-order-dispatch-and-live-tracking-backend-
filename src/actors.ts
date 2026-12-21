@@ -9,6 +9,7 @@ export async function createActors(
   count: number,
   near: Coords,
   capacity: number,
+  seedLocation = false,
 ) {
   const { rows } = await tx.query<{ id: string; capacity: number }>(
     `
@@ -20,10 +21,10 @@ export async function createActors(
       SELECT id,capacity,generate_series(1,capacity) FROM created
     ), online AS (
       INSERT INTO locations(rider_id,position)
-      SELECT id,point(lng,lat) FROM created WHERE role='rider'
+      SELECT id,point(lng,lat) FROM created WHERE role='rider' AND $6::boolean
     )
     SELECT id,capacity FROM created`,
-    [role, near.lat, near.lng, role === 'rider' ? capacity : 0, count],
+    [role, near.lat, near.lng, role === 'rider' ? capacity : 0, count, seedLocation],
   );
   return rows;
 }
@@ -93,7 +94,7 @@ export function actors(api: Api, pool: Pool, evaluation: boolean) {
     async (req) => {
       const { riders, restaurants, customers, near, rider_capacity } = req.body;
       return transaction(pool, async (tx) => ({
-        riders: issue('rider', await createActors(tx, 'rider', riders, near, rider_capacity)),
+        riders: issue('rider', await createActors(tx, 'rider', riders, near, rider_capacity, true)),
         restaurants: issue('restaurant', await createActors(tx, 'restaurant', restaurants, near, 0)),
         customers: issue('customer', await createActors(tx, 'customer', customers, near, 0)),
       }));

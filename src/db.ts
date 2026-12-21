@@ -16,16 +16,20 @@ export function database(url: string, max = 24) {
 
 export async function transaction<T>(pool: Pool, work: (tx: PoolClient) => Promise<T>) {
   const tx = await pool.connect();
+  let discard = false;
   try {
     await tx.query('BEGIN');
     const result = await work(tx);
     await tx.query('COMMIT');
     return result;
   } catch (error) {
-    await tx.query('ROLLBACK').catch(() => {});
+    // A failed rollback leaves the session in an unknown transaction state.
+    await tx.query('ROLLBACK').catch(() => {
+      discard = true;
+    });
     throw error;
   } finally {
-    tx.release();
+    tx.release(discard);
   }
 }
 

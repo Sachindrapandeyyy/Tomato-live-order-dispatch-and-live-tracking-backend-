@@ -30,7 +30,7 @@ export function place(
   drop?: Coords,
 ) {
   const hash = createHash('sha256')
-    .update(JSON.stringify([restaurant, total, drop?.lat, drop?.lng]))
+    .update(JSON.stringify([restaurant.toLowerCase(), total, drop?.lat, drop?.lng]))
     .digest('hex');
   return transaction(pool, async (tx) => {
     const result = await tx.query<{ id: string }>(

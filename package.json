@@ -15,6 +15,7 @@
     "admin": "node --env-file-if-exists=.env dist/src/admin.js",
     "simulate": "node --env-file-if-exists=.env --import tsx scripts/simulate.ts",
     "test": "node --env-file-if-exists=.env --import tsx --test tests/*.test.ts",
+    "test:replicas": "npm run build && node --env-file-if-exists=.env dist/tests/replicas.js",
     "lint": "biome check .",
     "format": "biome check --write .",
     "check": "npm run lint && npm run build && npm test"

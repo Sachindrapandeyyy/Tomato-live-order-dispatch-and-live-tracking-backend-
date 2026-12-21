@@ -28,6 +28,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+      - run: npm run test:replicas
       - run: npm run setup
       - run: docker compose config --quiet
       - run: docker compose up --build --wait --wait-timeout 90

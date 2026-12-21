@@ -15,6 +15,7 @@
 | `npm run build && npm start` | Compile and run directly with Node |
 | `npm run admin` | Issue an admin JWT from the compiled local checkout |
 | `npm run check` | Lint, compile and test against `TEST_DATABASE_URL` |
+| `npm run test:replicas` | Run two local processes, exercise cross-process delivery and audit 501 orders in a disposable schema |
 | `npm run demo` | Exercise a complete order and its live stream |
 
 The admin CLI requires database and signing-key access. It creates an admin row and prints a bearer token. Keep its output out of logs and issue individual actors through `POST /api/admin/actors`. The evaluator provisions all three non-admin roles without an admin JWT.
@@ -43,7 +44,7 @@ The evaluation route has a separate 30 requests/minute limit per IP. Support all
 2. Provision PostgreSQL 17 and supply `DATABASE_URL`, `JWT_SECRET` and `WEBHOOK_SECRET` through the deployment's secret store. Use a database role with rights to create schema objects on first start. Keep the working directory at `/service`. All replicas must share the same database and signing secrets.
 3. For a dedicated automated evaluation, set `ENABLE_EVAL=true` and `WEBHOOK_SECRET=whsec_aiopen_r2_test`. Use synthetic data only. For any other environment, disable the hook and replace the public test secret. Startup rejects that public key outside evaluation.
 4. Route TLS traffic to container port 3000. Preserve the Authorization and X-Signature headers and the exact webhook bytes. Disable response buffering and transformation on SSE paths. Set proxy idle timeouts above the 10-second heartbeat.
-5. Check `GET /health/live` and `GET /health/ready`. Readiness includes a database query. Confirm at least one replica has active workers and check queue age separately. Run `npm run demo` only on the isolated evaluation deployment.
+5. Check `GET /health/live` and `GET /health/ready`. Both bypass API rate limits. Readiness returns `503` if its database query fails. Confirm at least one replica has active workers and check queue age separately. Run `npm run demo` only on the isolated evaluation deployment.
 
 Migrations run in filename order inside an advisory-locked transaction. Add a numbered SQL migration for each change. Keep rollouts compatible with older replicas, back up first and rehearse restores. SIGTERM closes streams and stops worker loops. PostgreSQL rolls back uncommitted work after abrupt termination. Persisted jobs and deadlines are picked up by another worker.
 

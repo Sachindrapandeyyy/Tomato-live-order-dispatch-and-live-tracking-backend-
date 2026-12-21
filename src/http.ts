@@ -49,7 +49,8 @@ export function allow(...roles: Role[]) {
 
 export const object = <T extends TProperties>(properties: T): TObject<T> =>
   Type.Object(properties, { additionalProperties: false });
-export const id = Type.String({ format: 'uuid' });
+// The validator also accepts UUID URNs. PostgreSQL expects a bare UUID.
+export const id = Type.String({ format: 'uuid', minLength: 36, maxLength: 36 });
 export const byId = object({ id });
 export const coords = object({
   lat: Type.Number({ minimum: -90, maximum: 90 }),

@@ -158,12 +158,269 @@ test('OpenAPI, strict JSON validation, authentication and evaluation flag', asyn
       (await locked.inject({ method: 'POST', url: '/api/eval/actors', payload: {} })).statusCode,
       404,
     );
-    await locked.inject('/health/live');
-    const limited = await locked.inject('/health/live');
+    for (const path of ['/health/live', '/health/ready', '/health/live']) {
+      assert.equal(
+        (await locked.inject(path)).statusCode,
+        200,
+        'Health checks must remain available under rate limiting',
+      );
+    }
+    const inbox = () =>
+      locked.inject({
+        url: `/api/riders/${f.first.id}/offers`,
+        headers: { authorization: `Bearer ${f.first.token}` },
+      });
+    assert.equal((await inbox()).statusCode, 200);
+    const limited = await inbox();
     assert.equal(limited.statusCode, 429);
     assert.equal(limited.json().error.code, 'RATE_LIMITED');
   } finally {
     await locked.close();
+  }
+});
+
+test('offer rotation reaches every eligible rider before reusing a timed out rider', async () => {
+  const f = await seed(4, 1);
+  for (const [i, rider] of f.riders.entries()) await ping(rider, near.lat + i * 0.002);
+  await ready(f);
+  for (const [i, rider] of f.riders.entries()) {
+    if (i > 0) {
+      // Advance offer deadlines only. All four couriers are still pinging.
+      await pool.query(
+        "UPDATE offers SET created_at=created_at-interval '30 seconds',expires_at=expires_at-interval '30 seconds'",
+      );
+      await pool.query('UPDATE dispatch_jobs SET due_at=clock_timestamp()');
+    }
+    await dispatch();
+    assert.equal(
+      (await offers(rider)).length,
+      1,
+      `Expected rider number ${i + 1} to get the next offer`,
+    );
+  }
+});
+
+test('concurrent GPS writes keep the newest ping when the row is temporarily locked', async () => {
+  const f = await seed();
+  const blocker = await pool.connect();
+  const requests: ReturnType<typeof ping>[] = [];
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT 1 FROM locations WHERE rider_id=$1 FOR UPDATE', [f.first.id]);
+    for (const lat of [12.98, 12.99]) {
+      requests.push(ping(f.first, lat));
+      const until = Date.now() + 3000;
+      for (;;) {
+        const {
+          rows: [result],
+        } = await pool.query(`SELECT count(*)::int AS n FROM pg_stat_activity
+          WHERE datname=current_database() AND usename=current_user
+            AND wait_event_type='Lock' AND query LIKE '%INSERT INTO locations%'`);
+        if (result.n >= requests.length) break;
+        assert.ok(Date.now() < until, 'Expected location requests to be queued');
+        await pause(15);
+      }
+    }
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
+  for (const result of await Promise.all(requests)) assert.equal(result.statusCode, 200, result.body);
+  const {
+    rows: [latest],
+  } = await pool.query('SELECT position[1] AS lat FROM locations WHERE rider_id=$1', [f.first.id]);
+  assert.equal(latest.lat, 12.99);
+});
+
+test('UUID case does not change rider identity or order idempotency', async () => {
+  const f = await seed();
+  const res = await request(`riders/${f.first.id.toUpperCase()}/offers`, f.first);
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal((await create(f, 'case')).statusCode, 201);
+  const retry = await create(
+    { ...f, restaurant: { ...f.restaurant, id: f.restaurant.id.toUpperCase() } },
+    'case',
+  );
+  assert.equal(retry.statusCode, 200, retry.body);
+});
+
+test('invalid provider identifiers fail validation and leave payment pending', async () => {
+  const f = await seed();
+  const { id } = (await create(f)).json<Order>();
+  for (const event of ['broken\u0000id', '    ']) {
+    const result = await payment(id, 2500, event);
+    assert.equal(result.statusCode, 400, result.body);
+  }
+  assert.equal((await request(`orders/${id}`, f.customer)).json().paid, false);
+});
+
+test('SSE closes at JWT expiry instead of waiting for the next heartbeat', async () => {
+  const f = await seed();
+  const { id } = (await create(f)).json<Order>();
+  const token = api.jwt.sign({ sub: f.customer.id, role: 'customer' }, { expiresIn: 2 });
+  const response = await fetch(`${origin}/api/orders/${id}/track`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(4500),
+  });
+  const reader = response.body?.getReader();
+  assert.ok(reader);
+  assert.equal(response.status, 200);
+  try {
+    assert.ok((await reader.read()).value);
+    assert.ok((await reader.read()).done);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+});
+
+test('an accept waiting on the order lock must still beat the database deadline', async () => {
+  const f = await seed();
+  await ping(f.second, 14);
+  const id = await ready(f);
+  await dispatch();
+  const offer = await only(f.first);
+  const gate = await pool.connect();
+  const pending = async () => {
+    await gate.query('BEGIN');
+    const {
+      rows: [lock],
+    } = await gate.query('SELECT pg_backend_pid() AS pid FROM orders WHERE id=$1 FOR UPDATE', [id]);
+    const result = accept(f.first, offer);
+    const until = Date.now() + 3000;
+    for (;;) {
+      // Read from another transaction so pg_stat_activity doesn't reuse an earlier snapshot.
+      const {
+        rows: [locks],
+      } = await pool.query(
+        `SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE datname=current_database() AND $1::int=ANY(pg_blocking_pids(pid))`,
+        [lock.pid],
+      );
+      if (locks.n > 0) break;
+      assert.ok(Date.now() < until, 'Expected acceptance to wait on the locked order');
+      await pause(15);
+    }
+    // Simulate the deadline passing after the acceptance transaction began.
+    await gate.query('UPDATE offers SET expires_at=clock_timestamp() WHERE id=$1', [offer.offer_id]);
+    await gate.query('COMMIT');
+    return result;
+  };
+  try {
+    assert.equal((await pending()).statusCode, 409);
+    assert.equal((await request(`orders/${id}`, f.customer)).json().rider_id, null);
+  } catch (error) {
+    await gate.query('ROLLBACK');
+    throw error;
+  } finally {
+    gate.release();
+  }
+});
+
+test('a rider going offline cannot see or claim pending offers until another ping', async () => {
+  const f = await seed();
+  await ping(f.second, 14);
+  await ready(f);
+  await dispatch();
+  const offer = await only(f.first);
+  await pool.query(
+    "UPDATE locations SET seen_at=clock_timestamp()-interval '60 seconds' WHERE rider_id=$1",
+    [f.first.id],
+  );
+  assert.deepEqual(await offers(f.first), []);
+  assert.equal((await accept(f.first, offer)).statusCode, 409);
+  await ping(f.first, near.lat);
+  assert.equal((await only(f.first)).offer_id, offer.offer_id);
+  assert.equal((await accept(f.first, offer)).statusCode, 200);
+});
+
+test('tracking clears stale GPS and ETA at the freshness boundary without waiting for a heartbeat', async () => {
+  const f = await seed();
+  await ping(f.second, 14);
+  const id = await ready(f);
+  await dispatch();
+  await accept(f.first, await only(f.first));
+  await pool.query(
+    "UPDATE locations SET seen_at=clock_timestamp()-interval '58 seconds' WHERE rider_id=$1",
+    [f.first.id],
+  );
+  const response = await fetch(`${origin}/api/orders/${id}/track`, {
+    headers: { authorization: `Bearer ${f.customer.token}` },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
+  assert.ok(reader);
+  let buffer = '';
+  try {
+    while (buffer.split('\n\n').length < 3) {
+      const chunk = await reader.read();
+      assert.ok(chunk.value, 'Expected a tracking update when the GPS point expires');
+      buffer += chunk.value;
+    }
+    const frames = buffer
+      .split('\n\n')
+      .filter(Boolean)
+      .map((frame) => JSON.parse(frame.slice(6)));
+    assert.ok(frames[0].rider_location);
+    assert.equal(frames[1].rider_location, null);
+    assert.equal(frames[1].eta_seconds, null);
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+});
+
+test('bare UUID validation prevents database input errors', async () => {
+  const f = await seed();
+  const res = await request(`orders/urn:uuid:${randomUUID()}`, f.customer);
+  assert.equal(res.statusCode, 400, res.body);
+});
+
+test('a failed enqueue rolls back READY and the audit entry before retry', async () => {
+  const f = await seed();
+  const { id } = (await create(f)).json<Order>();
+  await payment(id);
+  await status(id, f.restaurant, 'ACCEPTED');
+  // Simulate a queue write failure in this test's throwaway schema.
+  await pool.query('ALTER TABLE dispatch_jobs ADD CONSTRAINT queue_unavailable CHECK (false)');
+  try {
+    const failed = await status(id, f.restaurant, 'READY');
+    assert.equal(failed.statusCode, 500);
+    assert.equal(failed.json().error.code, 'INTERNAL_ERROR');
+    assert.equal((await request(`orders/${id}`, f.customer)).json().status, 'ACCEPTED');
+    assert.equal((await pool.query("SELECT 1 FROM order_history WHERE status='READY'")).rowCount, 0);
+  } finally {
+    await pool.query('ALTER TABLE dispatch_jobs DROP CONSTRAINT queue_unavailable');
+  }
+  assert.equal((await status(id, f.restaurant, 'READY')).statusCode, 200);
+  assert.equal((await pool.query('SELECT 1 FROM dispatch_jobs')).rowCount, 1);
+});
+
+test('database enforces unique claims and physical capacity independently of worker selection', async () => {
+  const f = await seed(2, 1);
+  await ping(f.second, 14);
+  const first = await ready(f);
+  await dispatch();
+  const second = await ready(f);
+  const reserve = (order: string, rider: string, slot: number) =>
+    pool.query('INSERT INTO offers(order_id,rider_id,slot) VALUES ($1,$2,$3)', [order, rider, slot]);
+  await assert.rejects(reserve(first, f.second.id, 1), { constraint: 'one_active_offer' });
+  await assert.rejects(reserve(second, f.first.id, 1), { constraint: 'one_load_per_slot' });
+  await assert.rejects(reserve(second, f.first.id, 2), { code: '23503' });
+  assert.equal((await pool.query('SELECT 1 FROM offers')).rowCount, 1);
+});
+
+test('readiness reports database unavailability without exposing internal details', async () => {
+  const disconnected = database(settings.url);
+  const instance = await build(settings, disconnected);
+  await disconnected.end();
+  try {
+    assert.equal((await instance.inject('/health/live')).statusCode, 200);
+    const response = await instance.inject('/health/ready');
+    assert.equal(response.statusCode, 503);
+    assert.equal(response.json().error.code, 'NOT_READY');
+    assert.equal(response.json().error.message, 'Database unavailable');
+  } finally {
+    await instance.close();
   }
 });
 
@@ -294,7 +551,7 @@ test('owner-only SSE carries real movement, ETA, pickup and terminal delivery', 
   const f = await seed();
   await ping(f.second, 14);
   const id = await ready(f);
-  const path = `orders/${id}/track`;
+  const path = `orders/${id.toUpperCase()}/track`;
   assert.equal((await request(path, f.other)).statusCode, 404);
   const controller = new AbortController();
   const res = await fetch(`${origin}/api/${path}`, {
@@ -417,6 +674,11 @@ test('admin can provision actors and inspect ops evidence, non-admins cannot', a
   const result = await request('admin/actors', admin, body);
   assert.equal(result.statusCode, 201);
   assert.equal(result.json().capacity, 2);
+  const rider = result.json<Rider>();
+  const route = async () => (await request(`riders/${rider.id}/route`, rider)).json().route;
+  assert.equal(await route(), null, 'A provisioned rider must send a GPS ping before appearing online');
+  await ping(rider, near.lat);
+  assert.deepEqual((await route()).stops, []);
   const id = await ready(f);
   const path = `admin/orders/${id}/delay`;
   assert.equal((await request(path, f.customer)).statusCode, 403);

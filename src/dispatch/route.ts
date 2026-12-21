@@ -1,6 +1,4 @@
-import { Type } from '@sinclair/typebox';
-import type { Pool } from 'pg';
-import { type Api, allow, byId, type Coords, coords, errors, forbidden, id, object } from '../http.js';
+import type { Coords } from '../http.js';
 
 export interface Load {
   id: string;
@@ -65,42 +63,4 @@ export function plan(start: Coords, loads: Load[]) {
     return { ...stop, eta_seconds: seconds };
   });
   return { distance_m: Math.round(route.distance), stops };
-}
-
-export function routes(api: Api, pool: Pool) {
-  const result = object({
-    distance_m: Type.Integer(),
-    stops: Type.Array(
-      object({
-        order_id: id,
-        action: Type.Union([Type.Literal('PICKUP'), Type.Literal('DROPOFF')]),
-        location: coords,
-        eta_seconds: Type.Integer(),
-      }),
-    ),
-  });
-  api.get(
-    '/api/riders/:id/route',
-    {
-      onRequest: allow('rider'),
-      schema: {
-        tags: ['Riders'],
-        summary: 'Plan a shared pickup and delivery route from a fresh ping',
-        params: byId,
-        response: { 200: object({ route: Type.Union([result, Type.Null()]) }), ...errors },
-      },
-    },
-    async (req) => {
-      if (req.params.id !== req.user.sub) forbidden();
-      const {
-        rows: [row],
-      } = await pool.query<Coords & { loads: Load[] }>(
-        `
-      SELECT position[0] AS lng,position[1] AS lat,route_loads(rider_id) AS loads FROM locations
-      WHERE rider_id=$1 AND seen_at>statement_timestamp()-interval '60 seconds'`,
-        [req.params.id],
-      );
-      return { route: row ? plan(row, row.loads) : null };
-    },
-  );
 }

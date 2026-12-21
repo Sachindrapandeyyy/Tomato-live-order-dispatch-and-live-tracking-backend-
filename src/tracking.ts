@@ -1,6 +1,6 @@
 import type { ServerResponse } from 'node:http';
 import { Client, type Pool } from 'pg';
-import { type Api, allow, byId, errors } from './http.js';
+import { type Api, ApiError, allow, byId, errors } from './http.js';
 import { snapshot, terminal } from './orders/view.js';
 
 type Subscription = { refresh: () => void; end: () => void };
@@ -64,10 +64,16 @@ export async function tracking(api: Api, pool: Pool, url: string) {
       },
     },
     async (req, reply) => {
-      const { id } = req.params;
-      const initial = await snapshot(pool, id, req.user);
+      const initial = await snapshot(pool, req.params.id, req.user);
+      // Notifications use PostgreSQL's canonical lowercase UUID spelling.
+      const id = initial.id;
+      const expiresAt = req.user.exp * 1000;
+      if (Date.now() >= expiresAt) throw new ApiError(401, 'UNAUTHORIZED', 'Token expired');
+      if (stopped) throw new ApiError(503, 'NOT_READY', 'Tracking is shutting down');
       reply.hijack();
       const stream = reply.raw;
+      // A client may have disconnected while the first snapshot was in flight.
+      if (stream.destroyed) return;
       stream.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-transform',
@@ -80,18 +86,30 @@ export async function tracking(api: Api, pool: Pool, url: string) {
       let running = false;
       let dirty = false;
       let closed = false;
+      let gpsExpiry: NodeJS.Timeout | undefined;
       function end() {
         if (closed) return;
         closed = true;
         clearInterval(heartbeat);
+        clearTimeout(expiry);
+        clearTimeout(gpsExpiry);
         group.delete(subscription);
         if (!group.size) subscribers.delete(id);
         if (!stream.destroyed) stream.end();
       }
       function send(order: typeof initial) {
+        if (Date.now() >= expiresAt) return end();
         const data = JSON.stringify(order);
-        if (data !== previous) write(stream, `data: ${data}\n\n`);
-        previous = data;
+        if (data !== previous) {
+          write(stream, `data: ${data}\n\n`);
+          previous = data;
+          clearTimeout(gpsExpiry);
+          // Silence generates no NOTIFY. Re-read at expiry so a newer ping wins.
+          if (order.rider_location) {
+            const ttl = Date.parse(order.rider_location.seen_at) + 60_000 - Date.now();
+            gpsExpiry = setTimeout(refresh, Math.max(1, ttl + 10));
+          }
+        }
         if (terminal(order.status)) end();
       }
       async function refresh() {
@@ -114,8 +132,8 @@ export async function tracking(api: Api, pool: Pool, url: string) {
       const subscription = { refresh, end };
       group.add(subscription);
       stream.once('close', end);
+      const expiry = setTimeout(end, expiresAt - Date.now());
       const heartbeat = setInterval(() => {
-        if (Date.now() >= req.user.exp * 1000) return end();
         write(stream, ': heartbeat\n\n');
         void refresh();
       }, 10000);

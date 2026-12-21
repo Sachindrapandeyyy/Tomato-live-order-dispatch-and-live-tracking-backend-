@@ -29,15 +29,20 @@ async function nearest(tx: PoolClient, job: Job, radius: number) {
     `
     SELECT s.rider_id,s.slot FROM locations l
       JOIN rider_slots s ON s.rider_id=l.rider_id
+      LEFT JOIN (
+        SELECT rider_id, max(expires_at) AS last_expiry
+        FROM offers WHERE order_id=$6 AND state='EXPIRED'
+        GROUP BY rider_id
+      ) AS history ON history.rider_id=s.rider_id
     WHERE (l.position <@ box(point($1::float8-$3,$2::float8-$4),point($1::float8+$3,$2::float8+$4))
       OR ($7 AND l.position <@ box(point($8::float8-$3,$2::float8-$4),point($8::float8+$3,$2::float8+$4))))
       AND l.seen_at > statement_timestamp() - interval '60 seconds'
       AND metres(l.position,point($1,$2)) <= $5
       AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.rider_id=s.rider_id AND o.slot=s.slot
                        AND o.state IN ('PENDING','ACCEPTED'))
-      AND NOT EXISTS (SELECT 1 FROM offers h WHERE h.order_id=$6 AND h.rider_id=s.rider_id
-                       AND h.state='EXPIRED' AND h.expires_at > statement_timestamp() - interval '60 seconds')
-    ORDER BY metres(l.position,point($1,$2)),s.slot,s.rider_id
+      AND (history.last_expiry IS NULL OR history.last_expiry <= statement_timestamp() - interval '60 seconds')
+    -- Try the closest untried rider first, then rotate by the oldest timeout.
+    ORDER BY history.last_expiry NULLS FIRST, metres(l.position,point($1,$2)),s.slot,s.rider_id
     LIMIT 1 FOR UPDATE OF s SKIP LOCKED`,
     [job.lng, job.lat, span, dy, radius, job.order_id, wrap, other],
   );
