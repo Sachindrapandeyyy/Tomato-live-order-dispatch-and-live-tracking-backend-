@@ -1,6 +1,6 @@
 import { Type } from '@sinclair/typebox';
 import type { Pool } from 'pg';
-import { type Api, allow, byId, coords, errors, forbidden, id, object, ok } from '../http.js';
+import { type Api, allow, byId, coords, errors, forbidden, id, object, ok, typed } from '../http.js';
 import { orderSchema } from '../orders/view.js';
 import { acceptOffer, listOffers, recordPing, routeFor } from './service.js';
 
@@ -45,21 +45,32 @@ export function riders(api: Api, pool: Pool) {
       return { offers: await listOffers(pool, riderId(req)) };
     },
   );
-  api.post(
-    '/api/riders/:id/offers/:offerId/accept',
-    {
-      onRequest,
-      schema: {
-        tags: ['Riders'],
-        summary: 'Claim a reserved slot before the 30 second deadline',
-        params: object({ id, offerId: id }),
-        response: { 200: orderSchema, ...errors },
+  // The rider and offer are both in the URL. Some HTTP clients send a JSON
+  // content type even for a zero-byte POST. Keep this exception route-local.
+  api.register(async (scope) => {
+    const parse = scope.getDefaultJsonParser('error', 'error');
+    scope.removeContentTypeParser('application/json');
+    scope.addContentTypeParser('application/json', { parseAs: 'string' }, (req, raw, done) => {
+      if (raw.length === 0) return done(null, undefined);
+      parse(req, raw.toString(), done);
+    });
+    typed(scope).post(
+      '/api/riders/:id/offers/:offerId/accept',
+      {
+        onRequest,
+        schema: {
+          tags: ['Riders'],
+          summary: 'Claim a reserved slot before the 30 second deadline',
+          description: 'No body is required. An empty JSON object is also accepted.',
+          params: object({ id, offerId: id }),
+          response: { 200: orderSchema, ...errors },
+        },
       },
-    },
-    async (req) => {
-      return acceptOffer(pool, riderId(req), req.params.offerId);
-    },
-  );
+      async (req) => {
+        return acceptOffer(pool, riderId(req), req.params.offerId);
+      },
+    );
+  });
 
   const result = object({
     distance_m: Type.Integer(),

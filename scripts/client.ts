@@ -20,6 +20,7 @@ export interface Offer {
 export interface Order {
   id: string;
   total: number;
+  paid: boolean;
   status: string;
   rider_id: string | null;
   eta_seconds: number | null;

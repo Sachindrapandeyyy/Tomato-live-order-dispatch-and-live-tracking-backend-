@@ -95,7 +95,7 @@ The response has `riders: [{id, token, capacity}]`, `restaurants: [{id, token}]`
 | `GET /api/orders/:id` | Participant or admin | Full order including `id`, `status`, `total`, `paid`, `rider_id`, `rider_location` and `eta_seconds` |
 | `POST /api/riders/:id/location` | That rider | `{"lat":12.972,"lng":77.591}` |
 | `GET /api/riders/:id/offers` | That rider | `{"offers":[{"offer_id":"<uuid>","order_id":"<uuid>"}]}` |
-| `POST /api/riders/:id/offers/:offerId/accept` | That rider | Send `{}`. Returns the assigned order |
+| `POST /api/riders/:id/offers/:offerId/accept` | That rider | No body required. An empty JSON object `{}` is also accepted. Returns the assigned order |
 | `GET /api/riders/:id/route` | That rider | Ordered pickups and drop-offs with cumulative ETA |
 | `GET /api/orders/:id/track` | Owning customer or admin | Authenticated SSE snapshots |
 | `POST /api/support/ask` | Owning customer or admin | `{"order_id":"<uuid>","question":"Why is it late?"}` |
@@ -162,9 +162,10 @@ npm run check
 npm run test:replicas
 npm run simulate
 npm run simulate -- 300 100
+npm run simulate -- 300 100 --paced
 ```
 
-`check` runs Biome, strict TypeScript compilation and 35 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, duplicate queue deliveries, publication failure, pooled SSE reconnection, access checks, cross-instance support limits, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub. The [hosted entry point test](tests/hosted.test.ts) exercises cold starts and a full streamed delivery over loopback HTTP with PostgreSQL. It substitutes an in-process publisher for the managed queue transport.
+`check` runs Biome, strict TypeScript compilation and 36 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, duplicate queue deliveries, publication failure, pooled SSE reconnection, access checks, cross-instance support limits, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub. The [hosted entry point test](tests/hosted.test.ts) exercises cold starts and a full streamed delivery over loopback HTTP with PostgreSQL. It substitutes an in-process publisher for the managed queue transport.
 
 `npm run test:replicas` runs the [cross-process test](tests/replicas.ts) in a fresh test schema. A loopback proxy alternates requests across two independent API processes, each with six workers. The test runs the SSE demo and two bursts of 300 and 200 orders. It checks 501 deliveries against their completed offers, rider IDs, payments and status history and verifies the queue is empty. It needs no running application or public endpoint.
 
@@ -178,6 +179,8 @@ One local Windows run with Node 24, PostgreSQL 17, four workers and capacity two
 | 300 | 100 | 300 | 300 | 2 | 1.20 s / 5.06 s | 15.88 s |
 
 The [simulator](scripts/simulate.ts) uses only HTTP, sends moving GPS pings every five seconds and races two accept requests per offer. It asserts exactly one success and one rejection, checks active loads and verifies every delivery. Simulated delivery holds each slot for five seconds. The larger burst must wait for capacity to reopen. Latency starts immediately before the READY request and includes polling and both acceptance responses. These short local runs do not establish sustained daily capacity.
+
+Use `--paced` to spread order creation across 105 seconds with 900 ms inbox polling. The default burst uses up to 20 producers with 400 ms polling. Both modes enforce a 120-second deadline. After the timed run, each customer reads back their order. The simulator checks the order ID, total, payment flag, assigned rider, delivered status and final ETA. The `verified_customer_reads` count appears only after all checks succeed.
 
 Use an isolated evaluation database. Earlier seeded riders stay eligible for 60 seconds after their last ping. Wait for them to expire between runs or change `SIM_LAT` and `SIM_LNG`. Use `BASE_URL` to target another instance.
 

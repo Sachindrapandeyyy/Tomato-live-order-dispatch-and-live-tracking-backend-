@@ -631,6 +631,36 @@ test('offline and out-of-radius riders are excluded, and jobs survive an empty s
   await only(f.first);
 });
 
+test('offer acceptance supports an empty POST with or without a JSON content type', async () => {
+  const f = await seed();
+  await ping(f.first, near.lat);
+  await ping(f.second, near.lat + 0.02);
+  const headers = { authorization: `Bearer ${f.first.token}`, 'content-type': 'application/json' };
+  for (const jsonHeader of [true, false]) {
+    const id = await ready(f);
+    await dispatch();
+    const offer = await only(f.first);
+    const endpoint = `${origin}/api/riders/${f.first.id}/offers/${offer.offer_id}/accept`;
+    const broken = await fetch(endpoint, { method: 'POST', headers, body: '{' });
+    assert.equal(broken.status, 400);
+    const result = await fetch(endpoint, {
+      method: 'POST',
+      headers: jsonHeader ? headers : { authorization: headers.authorization },
+    });
+    assert.equal(result.status, 200, await result.clone().text());
+    const assigned = (await result.json()) as Order;
+    assert.equal(assigned.id, id);
+    assert.equal(assigned.rider_id, f.first.id);
+    assert.equal((await accept(f.first, offer)).statusCode, 409);
+    assert.equal((await status(id, f.restaurant, 'CANCELLED')).statusCode, 200);
+  }
+  const emptyPing = await fetch(`${origin}/api/riders/${f.first.id}/location`, {
+    method: 'POST',
+    headers,
+  });
+  assert.equal(emptyPing.status, 400);
+});
+
 test('multiple workers race over 12 orders and four slots, concurrent duplicate accepts cannot overbook', async () => {
   const f = await seed();
   await Promise.all(Array.from({ length: 12 }, () => ready(f)));

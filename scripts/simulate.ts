@@ -20,9 +20,10 @@ const riderCount = Number(process.argv[3] ?? 100);
 assert.ok(Number.isInteger(orderCount) && orderCount >= 1 && orderCount <= 500);
 assert.ok(Number.isInteger(riderCount) && riderCount >= 1 && riderCount <= 500);
 const near = { lat: Number(process.env.SIM_LAT ?? 12.97), lng: Number(process.env.SIM_LNG ?? 77.59) };
+const paced = process.argv.includes('--paced');
 const started = Date.now();
 const deadline = started + 120000;
-const readyAt = new Map<string, number>();
+const orders = new Map<string, { readyAt: number; customer: Actor; total: number }>();
 const owners = new Map<string, string>();
 const latency: number[] = [];
 let completed = 0;
@@ -52,7 +53,7 @@ async function create(customer: Actor, restaurant: Actor, i: number) {
   );
   await pay(order);
   await status(order.id, restaurant, 'ACCEPTED');
-  readyAt.set(order.id, Date.now());
+  orders.set(order.id, { readyAt: Date.now(), customer, total: order.total });
   await status(order.id, restaurant, 'READY');
 }
 
@@ -94,7 +95,7 @@ async function drive(rider: Rider, i: number) {
         assert.equal(results[0]?.rider_id, rider.id);
         assert.equal(results[0]?.id, id);
         assert.ok(!owners.has(id), 'Duplicate assignment');
-        const ready = readyAt.get(id);
+        const ready = orders.get(id)?.readyAt;
         assert.ok(ready, 'Found unrelated offer. Use an isolated evaluation database.');
         owners.set(id, rider.id);
         latency.push(Date.now() - ready);
@@ -104,7 +105,7 @@ async function drive(rider: Rider, i: number) {
         await status(id, rider, 'PICKED_UP');
       }
     }
-    await pause(400);
+    await pause(paced ? 900 : 400);
   }
 }
 
@@ -121,13 +122,33 @@ async function run() {
     parallel(seed.customers, async (customer, i) => {
       const restaurant = seed.restaurants[i % seed.restaurants.length];
       assert.ok(restaurant);
+      // Pace against one origin so individual HTTP latencies do not accumulate.
+      if (paced) await pause(Math.max(0, started + i * (105000 / orderCount) - Date.now()));
       await create(customer, restaurant, i);
     }),
     parallel(seed.riders, drive, riderCount),
   ]);
+  const finished = Date.now();
+  assert.ok(finished <= deadline, 'Workload exceeded the 120 second budget');
+  assert.equal(orders.size, orderCount);
   assert.equal(owners.size, orderCount);
   assert.equal(rejected, orderCount);
   assert.equal(completed, orderCount);
+  // A successful write alone cannot establish what a customer subsequently sees.
+  // Read every order back outside the timed window using its own customer token.
+  await parallel(
+    [...orders],
+    async ([id, { customer, total }]) => {
+      const view = await call<Order>(`orders/${id}`, customer);
+      assert.equal(view.id, id);
+      assert.equal(view.total, total);
+      assert.equal(view.paid, true);
+      assert.equal(view.rider_id, owners.get(id));
+      assert.equal(view.status, 'DELIVERED');
+      assert.equal(view.eta_seconds, 0);
+    },
+    10,
+  );
   latency.sort((a, b) => a - b);
   console.log(
     JSON.stringify(
@@ -137,7 +158,8 @@ async function run() {
         duplicate_accepts_rejected: rejected,
         peak_load: peakLoad,
         location_pings: pings,
-        elapsed_ms: Date.now() - started,
+        verified_customer_reads: orders.size,
+        elapsed_ms: finished - started,
         ready_to_accept_p50_ms: latency[Math.ceil(orderCount * 0.5) - 1],
         ready_to_accept_p95_ms: latency[Math.ceil(orderCount * 0.95) - 1],
       },
