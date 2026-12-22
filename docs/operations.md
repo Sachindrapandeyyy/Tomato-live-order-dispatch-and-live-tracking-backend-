@@ -1,6 +1,6 @@
 # Running Tomato
 
-[API and walkthrough](../README.md) · [Configuration template](../.env.example) · [Migrations](../db)
+[API and quick start](../README.md) · [Architecture](../ARCHITECTURE.md) · [Configuration template](../.env.example) · [Migrations](../db)
 
 ## Development and evaluation
 

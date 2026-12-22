@@ -1,28 +1,35 @@
 # Tomato · Order dispatch and live tracking
 
-[![Backend checks](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/actions/workflows/ci.yml/badge.svg)](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/actions/workflows/ci.yml)
-[![Node.js 24](https://img.shields.io/badge/Node.js-24-417e38)](https://nodejs.org/)
-[![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-336791)](https://www.postgresql.org/)
+[![Backend checks](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/actions/workflows/ci.yml)
+[![Node.js 24](https://img.shields.io/badge/Node.js-24-417e38)](package.json)
+[![PostgreSQL 17](https://img.shields.io/badge/PostgreSQL-17-336791)](compose.yaml)
 [![Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
 
-Tomato takes a paid food order from restaurant acceptance through delivery. A durable queue dispatches ready orders to nearby riders. Customers see the assigned rider, status and an updated ETA over Server-Sent Events.
+Tomato assigns ready food orders to nearby riders and streams delivery progress to customers. A background worker selects the rider. PostgreSQL reserves capacity, enforces the offer deadline and prevents duplicate assignments when workers race.
 
-[Hosted Swagger UI](https://tomato-dispatch.vercel.app/docs) · [OpenAPI JSON](https://tomato-dispatch.vercel.app/docs/json) · [Database readiness](https://tomato-dispatch.vercel.app/health/ready)
+**[Live API docs](https://tomato-dispatch.vercel.app/docs)** · [OpenAPI JSON](https://tomato-dispatch.vercel.app/docs/json) · [Readiness](https://tomato-dispatch.vercel.app/health/ready) · [Quick start](#run-locally) · [Architecture](ARCHITECTURE.md) · [Operations](docs/operations.md)
 
-**Start here** · [Vercel setup](docs/operations.md#deploy-on-vercel) · [Run locally](#run-locally) · [API contract](#api-contract) · [Dispatch walkthrough](#dispatch-walkthrough) · [Tests and load results](#tests-and-load-results) · [Operations](docs/operations.md)
+| Delivery rule | Default behavior |
+| --- | --- |
+| Matching | Nearest eligible rider within 5 km. At 25 due jobs the search expands to 7.5 km. |
+| Capacity | Each pending or accepted offer occupies one physical slot. A rider with two slots can share a route across two orders. |
+| Offer expiry | The rider has 30 seconds. A late claim returns `409`, even if the next offer has yet to arrive. |
+| Tracking | Riders send GPS every 5 seconds. After 60 seconds of silence, customers see no position or ETA until a fresh ping arrives. |
 
 ## Run locally
 
-Use Node.js 24, npm and Docker Compose v2. Run these commands from the repository root.
+Use **Node.js 24**, npm and Docker Compose v2. From a fresh checkout, run the following commands.
 
 ```sh
+git clone https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-.git tomato
+cd tomato
 npm ci
 npm run setup
 docker compose up --build --wait
 npm run demo
 ```
 
-Open [Swagger UI](http://127.0.0.1:3000/docs) or [OpenAPI JSON](http://127.0.0.1:3000/docs/json). The [demo](scripts/demo.ts) creates actors, opens an authenticated SSE stream, signs a payment, waits for a real offer, accepts it, moves the rider, asks support for an update and completes delivery.
+Open [local Swagger UI](http://127.0.0.1:3000/docs). The [demo](scripts/demo.ts) creates a customer, restaurant and rider, opens an authenticated stream, signs a mock payment, accepts a real offer and completes delivery. It also asks support for the current order status.
 
 ```text
 PLACED     paid=false  assigned=false  eta_seconds=null
@@ -36,90 +43,46 @@ PICKED_UP  paid=true   assigned=true   eta_seconds=86
 DELIVERED  paid=true   assigned=true   eta_seconds=0
 ```
 
-`npm run setup` generates private database and JWT secrets and preserves an existing `.env`. **This local profile enables evaluation.** It accepts the public test webhook secret and allows anonymous actor creation. Compose binds both ports to loopback. Use an isolated database and follow the [deployment guide](docs/operations.md) before exposing the service.
+These are example snapshots for the demo coordinates. Payment leaves the order `PLACED` until the restaurant accepts it. The rider's acceptance sets `rider_id` while the order stays `READY` until pickup.
 
-For native development, start only PostgreSQL with `docker compose up -d --wait postgres`, then use `npm run dev`. With an existing PostgreSQL 17 server, set `DATABASE_URL` and `TEST_DATABASE_URL` in `.env`. The latter must name a separate database ending in `_test`. The server applies migrations on startup.
+`npm run setup` generates local secrets and preserves any existing `.env`. Compose binds the API to `127.0.0.1:3000` and PostgreSQL to `127.0.0.1:54329`. Use `docker compose down` to stop both services and keep the database volume. For native development, start only the database with `docker compose up -d --wait postgres` and run `npm run dev`.
 
-## Architecture
-
-```mermaid
-flowchart LR
-  C[Customer] -->|JWT| API[Fastify API]
-  K[Restaurant] -->|Status| API
-  P[Payment provider] -->|Signed bytes| API
-  R[Rider] -->|GPS, inbox, accept| API
-  API -->|Order and job in one transaction| PG[(PostgreSQL)]
-  W[Dispatch workers] -->|Claim due jobs| PG
-  W -->|Reserve slots and set deadlines| PG
-  PG -->|NOTIFY after commit| S[SSE gateway]
-  S -->|Read current snapshot| PG
-  S -->|Status, position, ETA| C
-  API --> T[Support tools]
-  T -->|Owner-scoped reads| PG
-```
-
-One TypeScript service runs the API, worker loops and tracking gateway. PostgreSQL owns queue state, order history, payment receipts, rider positions and capacity reservations. An HTTP request can enqueue work but never runs the rider search. Instances share the same database and can process jobs concurrently.
-
-**Vercel** uses the same order, assignment and tracking logic. The [HTTP function](api/index.ts) publishes the order ID to Vercel Queues before committing `READY`. A [queue function](api/dispatch.ts) waits for the order lock, checks the database deadline and schedules the next attempt. On a failed publish the transaction rolls back and the restaurant can retry. PostgreSQL enforces exclusivity in both deployment modes.
-
-| Responsibility | Implementation |
-| --- | --- |
-| Role checks, validation, errors and OpenAPI | [HTTP primitives](src/http.ts) · [Application](src/app.ts) |
-| Legal transitions and scoped reads | [Order service](src/orders/service.ts) · [Order view](src/orders/view.ts) |
-| Payment authenticity and deduplication | [Webhook](src/payments.ts) |
-| Offer production, acceptance and route planning | [Worker](src/dispatch/worker.ts) · [Rider API](src/dispatch/riders.ts) · [Reservations and GPS](src/dispatch/service.ts) · [Planner](src/dispatch/route.ts) |
-| Tracking and evidence-based support | [SSE](src/tracking.ts) · [Support](src/support/routes.ts) |
-| Physical data constraints and migrations | [Schema](db/001_initial.sql) · [Active route query](db/002_route.sql) |
+> [!IMPORTANT]
+> The hosted demo and local setup use **evaluation mode**. Anyone can create test actors and sign mock payments using the public test secret. Use synthetic data only. Before handling private data, disable `ENABLE_EVAL`, replace `WEBHOOK_SECRET` and review the [deployment boundaries](docs/operations.md#deployment-boundaries).
 
 ## API contract
 
-Use `Content-Type: application/json` for JSON requests and `Authorization: Bearer <token>` for authenticated routes. Amounts are positive integers in minor currency units. IDs are UUIDs except for provider event IDs. Coordinates use decimal degrees.
+The hosted base URL is `https://tomato-dispatch.vercel.app`. Paths below include the `/api` prefix. Send JSON with `Content-Type: application/json` and authenticate with `Authorization: Bearer <token>`. Amounts are positive integers in minor units. Timestamps use UTC. Coordinates are decimal degrees.
 
-### Evaluation actors
+### Create evaluation actors
+
+`POST /api/eval/actors` is available when `ENABLE_EVAL=true`. It issues 24-hour JWTs. Use **Authorize** in [local Swagger UI](http://127.0.0.1:3000/docs) to switch roles. Tokens are specific to the environment that issued them.
 
 ```sh
-curl -s http://127.0.0.1:3000/api/eval/actors \
+curl -sS http://127.0.0.1:3000/api/eval/actors \
   -H 'Content-Type: application/json' \
   -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":12.97,"lng":77.59},"rider_capacity":2}'
 ```
 
-The response has `riders: [{id, token, capacity}]`, `restaurants: [{id, token}]` and `customers: [{id, token}]`. Copy a token into **Authorize** in Swagger UI. Tokens last 24 hours. Evaluation riders start online at `near`, restaurants use it as pickup, and customers use it as the default drop-off. Send rider positions every five seconds. With `ENABLE_EVAL` disabled this endpoint is absent.
+Each entry in `riders` has `id`, `token` and `capacity`. Entries in `restaurants` and `customers` have `id` and `token`. Evaluation riders start online at `near`. The same coordinates define restaurant pickup and the customer's default drop-off.
 
-### Order lifecycle
+### Place an order
 
-| Method and path | Caller | Request or response |
-| --- | --- | --- |
-| `POST /api/orders` | Customer | `Idempotency-Key` header and `{"restaurant_id":"<uuid>","total":34900,"delivery_location":{"lat":12.98,"lng":77.6}}` |
-| `POST /api/payments/webhook` | Signed provider | See [payment verification](#payment-verification) |
-| `POST /api/orders/:id/status` | Authorized actor | `{"status":"ACCEPTED"}` or another legal target |
-| `GET /api/orders/:id` | Participant or admin | Full order including `id`, `status`, `total`, `paid`, `rider_id`, `rider_location` and `eta_seconds` |
-| `POST /api/riders/:id/location` | That rider | `{"lat":12.972,"lng":77.591}` |
-| `GET /api/riders/:id/offers` | That rider | `{"offers":[{"offer_id":"<uuid>","order_id":"<uuid>"}]}` |
-| `POST /api/riders/:id/offers/:offerId/accept` | That rider | No body required. An empty JSON object `{}` is also accepted. Returns the assigned order |
-| `GET /api/riders/:id/route` | That rider | Ordered pickups and drop-offs with cumulative ETA |
-| `GET /api/orders/:id/track` | Owning customer or admin | Authenticated SSE snapshots |
-| `POST /api/support/ask` | Owning customer or admin | `{"order_id":"<uuid>","question":"Why is it late?"}` |
-| `GET /api/admin/orders/:id/delay` | Admin | Operational classification and supporting evidence |
-| `POST /api/admin/actors` | Admin | `{"role":"rider","near":{"lat":12.97,"lng":77.59},"capacity":2}` |
+`POST /api/orders` requires a customer JWT and an `Idempotency-Key` header of 1–128 printable ASCII characters without spaces. In a POSIX shell, set `CUSTOMER_TOKEN` and `RESTAURANT_ID` from the previous response. Repeat the request with the same key to test idempotency.
 
-Order creation derives the customer from the JWT. The optional `delivery_location` defaults to the customer's registered coordinates. A new key returns `201`. The same customer, key and payload return the same order with its current state and `200`. Reusing that key for a different payload returns `409`. A unique database key and a canonical request digest enforce these semantics under concurrency.
+```sh
+curl -i http://127.0.0.1:3000/api/orders \
+  -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: lunch-001' \
+  -d "{\"restaurant_id\":\"$RESTAURANT_ID\",\"total\":34900,\"delivery_location\":{\"lat\":12.98,\"lng\":77.6}}"
+```
 
-| From | To | Who can perform it |
-| --- | --- | --- |
-| `PLACED` | `ACCEPTED` | Owning restaurant after verified payment |
-| `ACCEPTED` | `READY` | Owning restaurant |
-| `READY` | `PICKED_UP` | Assigned rider after accepting an offer |
-| `PICKED_UP` | `DELIVERED` | Assigned rider |
-| `PLACED` | `CANCELLED` | Owning customer or restaurant |
-| `ACCEPTED`, `READY` | `CANCELLED` | Owning restaurant |
-
-Admins can perform the listed transitions with the same payment and assignment prerequisites. Acceptance by a rider sets `rider_id` while the order remains `READY`. Delivery and cancellation are terminal. Neither refunds nor price calculation are modeled by the mock provider.
-
-Failures use one JSON envelope, for example `{"error":{"code":"CONFLICT","message":"Payment is required before acceptance","request_id":"req-7"}}`. Expect `400` for invalid input, `401` for invalid credentials or signatures, `403` for role violations, `404` for absent or unrelated orders, `409` for conflicts and `429` for throttling.
+The first request returns `201`. A retry with the same customer, key and payload returns the current order with `200` and the same ID. Changing the payload returns `409`. Save the response's `id` as `ORDER_ID`. Order snapshots include `status`, `total`, `paid`, `rider_id`, `rider_location` and `eta_seconds`.
 
 ### Payment verification
 
-The provider signs the exact UTF-8 request body. See the executable [client](scripts/client.ts).
+The mock provider sends `POST /api/payments/webhook` with the following shape. Use the saved order ID and match the order total.
 
 ```json
 {"id":"evt_001","type":"payment.succeeded","data":{"order_id":"<uuid>","amount":34900}}
@@ -130,58 +93,139 @@ X-Signature: t=<unix-seconds>,v1=<hex digest>
 digest = HMAC-SHA256(secret, ASCII(t + ".") || raw_request_bytes)
 ```
 
-The server checks the digest in constant time, rejects timestamps more than 300 seconds away, locks the order, matches the total and inserts a receipt. Provider event IDs and paid order IDs are both unique. The first payment returns `200`. Replays return `409` with no further side effects. Payment marks the order paid. The restaurant then explicitly accepts it.
+Use `whsec_aiopen_r2_test` only in evaluation. The [example signer](scripts/client.ts) signs the exact UTF-8 bytes it sends. Changing whitespace after signing invalidates the signature. The [webhook](src/payments.ts) rejects timestamps more than 300 seconds from server time. First success returns `200`. Replaying a payment returns `409` without a second receipt.
 
-### Tracking and support
+<details>
+<summary>Sign and send a local test payment with Node.js 24</summary>
+
+Run this in the same POSIX shell after setting `ORDER_ID`. It uses the total from the example above. The exact same string is signed and sent.
+
+```sh
+node --input-type=module - "$ORDER_ID" <<'JS'
+import { createHmac, randomUUID } from 'node:crypto'
+
+const raw = JSON.stringify({
+  id: randomUUID(),
+  type: 'payment.succeeded',
+  data: { order_id: process.argv[2], amount: 34900 }
+})
+const t = Math.floor(Date.now() / 1000)
+const signature = createHmac('sha256', 'whsec_aiopen_r2_test')
+  .update(t + '.' + raw)
+  .digest('hex')
+const response = await fetch('http://127.0.0.1:3000/api/payments/webhook', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-Signature': 't=' + t + ',v1=' + signature
+  },
+  body: raw
+})
+console.log(response.status, await response.json())
+JS
+```
+
+Expect `200 { ok: true }`. Use the owning restaurant's token for `ACCEPTED` and `READY` in Swagger UI.
+
+</details>
+
+### Order lifecycle
+
+Use `POST /api/orders/:id/status` with a body such as `{"status":"ACCEPTED"}`. An administrator can perform the listed transitions with the same payment and assignment prerequisites.
+
+| From | To | Authorized caller and required condition |
+| --- | --- | --- |
+| `PLACED` | `ACCEPTED` | Owning restaurant after successful payment |
+| `ACCEPTED` | `READY` | Owning restaurant. This queues dispatch. |
+| `READY` | `PICKED_UP` | Assigned rider after accepting the offer |
+| `PICKED_UP` | `DELIVERED` | Assigned rider |
+| `PLACED` | `CANCELLED` | Owning customer or restaurant |
+| `ACCEPTED`, `READY` | `CANCELLED` | Owning restaurant |
+
+Delivery and cancellation are terminal. Cancellation releases any reservation. The mock payment provider has no refund event.
+
+### Rider, tracking and support endpoints
+
+| Method and path | Caller | Contract |
+| --- | --- | --- |
+| `POST /api/riders/:id/location` | That rider | Send `{"lat":12.972,"lng":77.591}` every five seconds. |
+| `GET /api/riders/:id/offers` | That rider | Returns `{"offers":[{"offer_id":"<uuid>","order_id":"<uuid>"}]}`. |
+| `POST /api/riders/:id/offers/:offerId/accept` | That rider | Send no body or `{}`. A successful claim returns the assigned order. |
+| `GET /api/riders/:id/route` | That rider | Ordered pickups and drop-offs with cumulative ETAs. |
+| `GET /api/orders/:id` | Owning customer, restaurant, assigned rider or admin | Current order snapshot. |
+| `GET /api/orders/:id/track` | Owning customer or admin | Server-Sent Events with full order snapshots. |
+| `POST /api/support/ask` | Owning customer or admin | Send `{"order_id":"<uuid>","question":"Why is it late?"}`. |
+| `GET /api/admin/orders/:id/delay` | Admin | Operational delay classification and evidence. |
+| `POST /api/admin/actors` | Admin | Provision one actor, for example `{"role":"rider","near":{"lat":12.97,"lng":77.59},"capacity":2}`. |
+
+Follow a customer's order from a second terminal with the same token and order ID.
 
 ```sh
 curl -N -H "Authorization: Bearer $CUSTOMER_TOKEN" \
   "http://127.0.0.1:3000/api/orders/$ORDER_ID/track"
 ```
 
-Each `data:` frame contains the same JSON snapshot as the order read. An initial snapshot arrives immediately. On Docker, committed changes trigger refreshes through `LISTEN/NOTIFY`. The stream schedules a fresh read at the GPS expiry deadline and closes at JWT expiry. On Vercel, each active stream reads a snapshot every 750 ms and closes after at most 270 seconds. Reconnect with the bearer token until a terminal status arrives. Both profiles send 10-second heartbeats. A reconnect returns current state. Rapid updates may coalesce. Terminal states hide GPS and close the stream.
+Each `data:` frame has the same shape as the order read. The stream sends an initial snapshot, changes and 10-second heartbeat comments. Close the client after `DELIVERED` or `CANCELLED`. For an earlier disconnect, reconnect with a valid token to obtain the current state. Vercel streams close after at most 270 seconds.
 
-ETA follows the rider's planned stops with a 1.25 street-distance factor, an assumed speed of 18 km/h, 90 seconds per pickup and 30 seconds per handoff. It is `null` without a fresh assigned rider, zero on delivery and `null` on cancellation. The planner evaluates all legal sequences for two orders. Larger loads use the nearest legal next stop.
+Support chooses `track_order` or `explain_delay`. Both tools read the authorized order. A local classifier runs without an API key. The optional model can select a tool, while server code supplies the status, location and ETA. See [support decisions](ARCHITECTURE.md#support-and-delay-classification).
 
-Support routes questions to `track_order` or `explain_delay`. A small local intent classifier works offline. With `OPENAI_API_KEY`, [function calling](https://developers.openai.com/api/docs/guides/function-calling/) selects one of the same read-only tools. The server binds the actor and order, reads current data and renders the answer. Model text never supplies an order status. The ops endpoint uses the same [classification rules](src/support/routes.ts), including dispatch wait, stale GPS, long preparation and long transit. It cannot attribute a delay to traffic or kitchen conditions without evidence.
+### Errors and retries
+
+```json
+{"error":{"code":"CONFLICT","message":"Payment is required before acceptance","request_id":"req-7"}}
+```
+
+| HTTP | Client action |
+| --- | --- |
+| `400` | Correct the payload, coordinates or headers. |
+| `401`, `403` | Check the token, role or webhook signature. |
+| `404` | Check the ID and actor. Reads hide orders belonging to another account. |
+| `409` | Read the current order or rider inbox. An expired offer ID cannot be reused. |
+| `429` | Back off. Support permits 60 questions per actor per minute across replicas. |
+| `503` | Check [readiness](https://tomato-dispatch.vercel.app/health/ready). For `QUEUE_UNAVAILABLE`, retry the rolled-back `READY` transition. |
 
 ## Dispatch walkthrough
 
-**How do two workers avoid assigning one order twice?** Moving to `READY` writes the order, audit row and durable job in one transaction. Each worker locks a due job and its order using `FOR UPDATE SKIP LOCKED`. It searches for the nearest fresh rider with an available slot and locks that slot. Two partial unique indexes enforce one active offer per order and one active offer per rider slot. A pending offer already consumes capacity. Losing a reservation race causes a retry.
+```mermaid
+flowchart LR
+    K[Restaurant] -->|READY| A[Order API]
+    A -->|Enqueue| J[(Dispatch jobs)]
+    W[Worker] -->|Claim due job| J
+    W -->|Reserve slot| O[(Offers)]
+    R[Rider] -->|Read and accept| A
+    A -->|Check deadline| O
+```
 
-**Why can a rider never exceed capacity?** Each rider owns numbered slots. A foreign key and a check constraint bind the slot number to the rider's configured capacity. Offers must reference a real slot. Acceptance keeps that slot occupied. Expiry, cancellation and delivery release it transactionally.
+A restaurant request writes a durable job. A separate worker finds the nearest eligible rider and reserves one slot. The database enforces one active offer per order and one load per slot. A rider who accepts after the deadline receives `409`, even when the worker is delayed.
 
-**What happens at 30 seconds?** The job's next due time is the offer deadline. Acceptance locks the order and checks `expires_at > clock_timestamp()` in PostgreSQL. At or after expiry it returns `409`, even if the worker has been stopped. The next worker expires the reservation and tries another rider. Untried eligible riders take priority, nearest first. If everyone has already been tried, the oldest timeout goes first, subject to a 60-second per-order cooldown. Native workers back off from 250 ms to two seconds after empty searches. The hosted worker uses delayed queue messages and backs off further for long periods without eligible riders.
-
-**How do location writes scale?** One upsert replaces each rider's latest point and receipt time. It compares database statement start times so a lock wait cannot turn an older write into a newer ping. Admin-provisioned riders become eligible only after their first ping. Offline riders see an empty inbox until they send a fresh ping. The table grows with riders, independent of ping count. A GiST bounding-box filter narrows the candidate set before exact spherical distance and a 60-second freshness filter. The normal search radius is 5 km. With at least 25 due jobs, it expands to 7.5 km. Both radii are configurable. The service sends notifications only for the rider's active orders.
+- [Why duplicate workers cannot double-assign an order](ARCHITECTURE.md#concurrent-dispatch)
+- [How a 30-second timeout moves the offer to another rider](ARCHITECTURE.md#deadlines-and-reassignment)
+- [How GPS writes, batching and ETA scale](ARCHITECTURE.md#location-and-routing)
+- [Docker and Vercel deployment guide](docs/operations.md)
 
 ## Tests and load results
 
-```sh
-npm run check
-npm run test:replicas
-npm run simulate
-npm run simulate -- 300 100
-npm run simulate -- 300 100 --paced
-```
+Run the checks from the repository root after starting Compose. The test suites use disposable schemas in `TEST_DATABASE_URL`, which must name a database ending in `_test`. The demo and simulator write synthetic orders to the API selected by `BASE_URL`, defaulting to `http://127.0.0.1:3000`.
 
-`check` runs Biome, strict TypeScript compilation and 36 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, duplicate queue deliveries, publication failure, pooled SSE reconnection, access checks, cross-instance support limits, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub. The [hosted entry point test](tests/hosted.test.ts) exercises cold starts and a full streamed delivery over loopback HTTP with PostgreSQL. It substitutes an in-process publisher for the managed queue transport.
+| Command | What it verifies |
+| --- | --- |
+| `npm run check` | Biome, strict TypeScript and 36 [automated tests](tests) covering the domain, HTTP API and hosted entry point. |
+| `npm run test:replicas` | Two processes serving alternating requests. Audits 501 deliveries, receipts, histories, offers and remaining jobs. |
+| `npm run simulate` | Default workload of 200 orders and 100 moving riders. |
+| `npm run simulate -- 300 100` | Burst with up to 20 concurrent order producers and 400 ms inbox polling. |
+| `npm run simulate -- 300 100 --paced` | One order every 350 ms over about 105 seconds, with 900 ms inbox polling. |
 
-`npm run test:replicas` runs the [cross-process test](tests/replicas.ts) in a fresh test schema. A loopback proxy alternates requests across two independent API processes, each with six workers. The test runs the SSE demo and two bursts of 300 and 200 orders. It checks 501 deliveries against their completed offers, rider IDs, payments and status history and verifies the queue is empty. It needs no running application or public endpoint.
+Use an isolated evaluation database. Wait at least 60 seconds after the previous fleet's last ping or set different `SIM_LAT` and `SIM_LNG` values between simulations. Otherwise, an older rider can receive an offer intended for the new workload.
 
-A separate Vercel evaluation run used 100 moving riders with capacity two. The HTTP simulator delivered 300 orders in 20.108 seconds, rejected 300 competing accepts and recorded a peak rider load of two. Reading each order again confirmed payment, delivery, the same rider and zero remaining ETA. This measured a short burst on an isolated evaluation deployment. See the [deployment checks](docs/operations.md#deploy-on-vercel) to reproduce it.
+### Measured on Vercel
 
-One local Windows run with Node 24, PostgreSQL 17, four workers and capacity two produced the following results.
+On 22 December 2026, the following runs used [revision 2b75251](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/tree/2b752515cc0a48ad1f5fa7606317e34330251974), 100 moving riders, capacity two and a 120-second deadline. The [simulator](scripts/simulate.ts) races two accept requests per offer and holds each simulated delivery for five seconds.
 
-| Orders | Moving riders | Delivered | Duplicate accepts rejected | Peak load | READY to accept p50 / p95 | Elapsed |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 200 | 100 | 200 | 200 | 2 | 1.02 s / 1.52 s | 10.10 s |
-| 300 | 100 | 300 | 300 | 2 | 1.20 s / 5.06 s | 15.88 s |
+| Workload | Delivered | Elapsed | READY to accept p50 / p95 | Rejected duplicate claims | Peak load |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Paced | 300 / 300 | 112.531 s | 1.115 s / 1.539 s | 300 | 2 |
+| Burst | 300 / 300 | 20.507 s | 0.863 s / 2.850 s | 300 | 2 |
 
-The [simulator](scripts/simulate.ts) uses only HTTP, sends moving GPS pings every five seconds and races two accept requests per offer. It asserts exactly one success and one rejection, checks active loads and verifies every delivery. Simulated delivery holds each slot for five seconds. The larger burst must wait for capacity to reopen. Latency starts immediately before the READY request and includes polling and both acceptance responses. These short local runs do not establish sustained daily capacity.
+Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 600 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
 
-Use `--paced` to spread order creation across 105 seconds with 900 ms inbox polling. The default burst uses up to 20 producers with 400 ms polling. Both modes enforce a 120-second deadline. After the timed run, each customer reads back their order. The simulator checks the order ID, total, payment flag, assigned rider, delivered status and final ETA. The `verified_customer_reads` count appears only after all checks succeed.
-
-Use an isolated evaluation database. Earlier seeded riders stay eligible for 60 seconds after their last ping. Wait for them to expire between runs or change `SIM_LAT` and `SIM_LNG`. Use `BASE_URL` to target another instance.
-
-[Operations and deployment](docs/operations.md) · [CI workflow](.github/workflows/ci.yml) · [Apache 2.0 license](LICENSE)
+[Architecture](ARCHITECTURE.md) · [Configuration](docs/operations.md#configuration) · [CI workflow](.github/workflows/ci.yml) · [Apache License 2.0](LICENSE)
