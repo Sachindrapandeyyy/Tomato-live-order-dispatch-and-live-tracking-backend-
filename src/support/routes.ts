@@ -3,6 +3,7 @@ import type { Pool } from 'pg';
 import type { Config } from '../config.js';
 import { type Actor, type Api, allow, byId, errors, id, object } from '../http.js';
 import { type Order, snapshot, statusSchema, terminal } from '../orders/view.js';
+import { reserveQuestion } from './quota.js';
 import { localTool, selectTool } from './router.js';
 
 export function classify(order: Order, now = Date.now()) {
@@ -74,7 +75,6 @@ export function support(api: Api, pool: Pool, config: Config) {
     '/api/support/ask',
     {
       onRequest: allow('customer', 'admin'),
-      config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
       schema: {
         tags: ['Support'],
         summary: 'Ask about an order or a delay',
@@ -87,6 +87,7 @@ export function support(api: Api, pool: Pool, config: Config) {
     },
     async (req) => {
       const { order_id, question } = req.body;
+      await reserveQuestion(pool, req.user.sub);
       if (config.modelKey) await snapshot(pool, order_id, req.user);
       const tool = await selectTool(question, config).catch(() => {
         req.log.warn('Using local support classifier');

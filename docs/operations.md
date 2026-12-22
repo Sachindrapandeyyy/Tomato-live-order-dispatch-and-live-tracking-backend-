@@ -36,7 +36,7 @@ The admin CLI requires database and signing-key access. It creates an admin row 
 | `RATE_LIMIT_PER_MINUTE` | 1200 requests per actor or anonymous IP, per process |
 | `OPENAI_API_KEY`, `SUPPORT_MODEL` | Optional tool selection. Default model `gpt-4.1-mini`. Omit the key for offline operation |
 
-The evaluation route has a separate 30 requests/minute limit per IP. Support allows 60/minute per actor. The in-memory limiter resets on restart. For a fleet, set a shared limit at the ingress. Under a reverse proxy, the API sees the proxy IP for anonymous traffic.
+The evaluation route has a separate 30 requests/minute limit per IP. General and evaluation limits are local to each process. Under a reverse proxy the API can see the proxy IP for anonymous traffic. Apply a shared ingress policy for fleet-wide IP limits. Support uses a [PostgreSQL counter](../src/support/quota.ts) per actor shared across all instances. Each one-minute window starts on the first question and permits 60 requests. Rejected attempts cannot extend it.
 
 ## Deploy on Vercel
 
@@ -56,11 +56,11 @@ In PowerShell use `$env:BASE_URL = 'https://your-project.vercel.app'` and run `n
 
 ### Hosted dispatch and tracking
 
-- The API locks the order, writes the job and publishes its ID. If publication fails, the transaction rolls back with `503 QUEUE_UNAVAILABLE`. Retry the transition. A worker that arrives before commit waits for the same order lock and then reads the committed job.
+- The API locks the order, writes the job and publishes its ID through the deployment-pinned QueueClient. Keep old consumers available until their delayed messages have drained. If publication fails, the transaction rolls back with `503 QUEUE_UNAVAILABLE`. Retry the transition. A worker that arrives before commit waits for the same order lock and then reads the committed job.
 - The consumer runs the same SQL reservation transaction as the Docker workers. A delayed message wakes it at the pending offer deadline. Acceptance and cancellation delete the job. Late or duplicated callbacks check PostgreSQL before doing work. Message delivery latency can delay the next offer but cannot extend the 30-second window.
 - Empty searches use a minimum one-second delay, rising to 10 seconds after 30 attempts and 60 seconds after 120 attempts. Monitor queue retries and overdue rows. If a delivery expires during a prolonged outage, republish the affected order ID to the queue after recovery. Running the native worker against the same database can also drain due jobs.
 - A transaction pooler cannot preserve a LISTEN session. Active streams refresh every 750 ms and send changed snapshots. The stream ends after 270 seconds, before the [function deadline](https://vercel.com/docs/functions/limitations). Reconnect using the same bearer token while valid. The first frame restores current state. Polling cost scales with active streams. Budget queue usage, database connections and function time before sustained traffic.
-- Rate limits are per warm instance. Use a shared ingress policy when enforcing a global quota. Local benchmark numbers describe the Docker or native profile only.
+- The 60-question support quota is shared across warm instances. General HTTP limits are per instance. Monitor the oldest due job across rollouts as well as API readiness.
 
 ## Deploy the image
 

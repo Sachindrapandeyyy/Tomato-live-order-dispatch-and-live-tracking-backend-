@@ -1,10 +1,10 @@
 import { attachDatabasePool } from '@vercel/functions';
-import { Queue } from '@vercel/queue';
+import { QueueClient } from '@vercel/queue';
 import { config } from '../config.js';
 import { database, migrate } from '../db.js';
 import type { Publish } from '../dispatch/scheduled.js';
 
-export const queue = new Queue();
+export const queue = new QueueClient();
 export const publish: Publish = async (orderId, delaySeconds, idempotencyKey) => {
   await queue.send('tomato-dispatch', { orderId }, { delaySeconds, idempotencyKey });
 };

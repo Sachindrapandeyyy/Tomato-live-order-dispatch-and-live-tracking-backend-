@@ -14,7 +14,13 @@ async function start() {
       try {
         await publish(orderId, 0);
       } catch (error) {
-        console.error('Dispatch publication failed', error instanceof Error ? error.name : 'QueueError');
+        console.error(
+          'Dispatch publication failed',
+          error instanceof Error ? error.name : 'QueueError',
+          error instanceof Error
+            ? error.message.replace(/\S*:\/\/\S+|[\w.-]{48,}/g, '[redacted]').slice(0, 230)
+            : undefined,
+        );
         throw new ApiError(
           503,
           'QUEUE_UNAVAILABLE',

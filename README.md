@@ -164,9 +164,11 @@ npm run simulate
 npm run simulate -- 300 100
 ```
 
-`check` runs Biome, strict TypeScript compilation and 34 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, duplicate queue deliveries, publication failure, pooled SSE reconnection, access checks, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub. The [hosted entry point test](tests/hosted.test.ts) exercises cold starts and a full streamed delivery over loopback HTTP with PostgreSQL. It substitutes an in-process publisher for the managed queue transport.
+`check` runs Biome, strict TypeScript compilation and 35 tests. The [integration suite](tests/api.test.ts) creates a random schema in the test database. It includes a real 30-second worker restart test, concurrent creation and acceptance, cancellation races, webhook replay, duplicate queue deliveries, publication failure, pooled SSE reconnection, access checks, cross-instance support limits, SSE, batching and surge. The [domain suite](tests/domain.test.ts) checks all 36 state pairs and exercises model tool selection with a stub. The [hosted entry point test](tests/hosted.test.ts) exercises cold starts and a full streamed delivery over loopback HTTP with PostgreSQL. It substitutes an in-process publisher for the managed queue transport.
 
 `npm run test:replicas` runs the [cross-process test](tests/replicas.ts) in a fresh test schema. A loopback proxy alternates requests across two independent API processes, each with six workers. The test runs the SSE demo and two bursts of 300 and 200 orders. It checks 501 deliveries against their completed offers, rider IDs, payments and status history and verifies the queue is empty. It needs no running application or public endpoint.
+
+A separate Vercel evaluation run used 100 moving riders with capacity two. The HTTP simulator delivered 300 orders in 20.108 seconds, rejected 300 competing accepts and recorded a peak rider load of two. Reading each order again confirmed payment, delivery, the same rider and zero remaining ETA. This measured a short burst on an isolated evaluation deployment. See the [deployment checks](docs/operations.md#deploy-on-vercel) to reproduce it.
 
 One local Windows run with Node 24, PostgreSQL 17, four workers and capacity two produced the following results.
 

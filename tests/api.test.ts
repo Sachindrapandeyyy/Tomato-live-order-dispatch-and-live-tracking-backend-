@@ -733,6 +733,37 @@ test('owner-only SSE carries real movement, ETA, pickup and terminal delivery', 
   }
 });
 
+test('support enforces a single 60-question budget across concurrent API instances', async (t) => {
+  const f = await seed();
+  const id = (await create(f)).json<Order>().id;
+  const replica = await build(settings, pool, false, {
+    streamLifetimeMs: 2000,
+    enqueue: async () => {},
+  });
+  t.after(() => replica.close());
+  const ask = (instance: typeof api) =>
+    instance.inject({
+      url: '/api/support/ask',
+      method: 'POST',
+      headers: { authorization: `Bearer ${f.customer.token}` },
+      payload: { order_id: id, question: 'Where is my order?' },
+    });
+  const replies = await Promise.all(Array.from({ length: 68 }, (_, i) => ask(i % 2 ? api : replica)));
+  assert.equal(replies.filter((res) => res.statusCode === 200).length, 60);
+  const limited = replies.filter((res) => res.statusCode === 429);
+  assert.equal(limited.length, 8);
+  for (const res of limited) assert.equal(res.json().error.code, 'RATE_LIMITED');
+  assert.equal((await ask(replica)).statusCode, 429);
+  await pool.query(
+    "UPDATE support_limits SET resets_at=clock_timestamp()-interval '1 second' WHERE actor_id=$1",
+    [f.customer.id],
+  );
+  assert.equal((await ask(api)).statusCode, 200);
+  assert.equal((await ask(replica)).statusCode, 200);
+  const result = await pool.query('SELECT used FROM support_limits WHERE actor_id=$1', [f.customer.id]);
+  assert.deepEqual(result.rows, [{ used: 2 }]);
+});
+
 test('support calls scoped tools and reports only observed data, including missing GPS', async () => {
   const f = await seed();
   await ping(f.second, 14);
