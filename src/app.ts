@@ -1,20 +1,25 @@
 import jwt from '@fastify/jwt';
 import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
-import swaggerUI from '@fastify/swagger-ui';
 import Fastify from 'fastify';
 import type { Pool } from 'pg';
 import { actors } from './actors.js';
 import type { Config } from './config.js';
 import { riders } from './dispatch/riders.js';
 import { startWorkers } from './dispatch/worker.js';
+import { docs } from './docs.js';
 import { ApiError, typed } from './http.js';
 import { orders } from './orders/routes.js';
 import { payments } from './payments.js';
 import { support } from './support/routes.js';
 import { tracking } from './tracking.js';
 
-export async function build(config: Config, pool: Pool, logging = false) {
+export interface Hosting {
+  enqueue: (orderId: string) => Promise<void>;
+  streamLifetimeMs: number;
+  ensureDatabase?: () => Promise<void>;
+}
+export async function build(config: Config, pool: Pool, logging = false, hosting?: Hosting) {
   const api = typed(
     Fastify({
       logger: logging,
@@ -71,10 +76,26 @@ export async function build(config: Config, pool: Pool, logging = false) {
       security: [{ bearer: [] }],
     },
   });
-  await api.register(swaggerUI, { routePrefix: '/docs', staticCSP: true });
+  docs(api);
   api.get('/health/live', { config: { rateLimit: false }, schema: { hide: true } }, async () => ({
     ok: true,
   }));
+  if (hosting?.ensureDatabase) {
+    const ensureDatabase = hosting.ensureDatabase;
+    api.addHook('preHandler', async (req) => {
+      const path = req.routeOptions.url;
+      if (path !== '/health/ready' && !path?.startsWith('/api/')) return;
+      try {
+        await ensureDatabase();
+      } catch (error) {
+        req.log.warn(
+          { reason: error instanceof Error ? error.name : 'DatabaseError' },
+          'Database initialization failed',
+        );
+        throw new ApiError(503, 'NOT_READY', 'Database unavailable');
+      }
+    });
+  }
   api.get('/health/ready', { config: { rateLimit: false }, schema: { hide: true } }, async (req) => {
     try {
       await pool.query('SELECT 1');
@@ -84,13 +105,20 @@ export async function build(config: Config, pool: Pool, logging = false) {
       throw new ApiError(503, 'NOT_READY', 'Database unavailable');
     }
   });
+  api.get('/', { schema: { hide: true } }, async (_req, reply) => reply.redirect('/docs'));
   actors(api, pool, config.evaluation);
-  orders(api, pool);
+  orders(api, pool, hosting?.enqueue);
   riders(api, pool);
   support(api, pool, config);
   await api.register(async (scoped) => payments(typed(scoped), pool, config.webhookSecret));
-  await tracking(api, pool, config.url);
-  const stop = startWorkers(pool, config.workers, config.radius, config.surgeRadius, api.log);
+  await tracking(api, pool, config.url, hosting?.streamLifetimeMs);
+  const stop = startWorkers(
+    pool,
+    hosting ? 0 : config.workers,
+    config.radius,
+    config.surgeRadius,
+    api.log,
+  );
   api.addHook('onClose', async () => {
     await stop();
   });

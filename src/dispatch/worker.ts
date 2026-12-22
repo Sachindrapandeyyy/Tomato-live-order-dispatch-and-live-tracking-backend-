@@ -49,17 +49,24 @@ async function nearest(tx: PoolClient, job: Job, radius: number) {
   return slot;
 }
 
-export function dispatchOne(pool: Pool, radius: number, surgeRadius = radius) {
+export function dispatchOne(pool: Pool, radius: number, surgeRadius = radius, orderId?: string) {
   return transaction(pool, async (tx) => {
+    // An external wake-up can arrive before the HTTP transaction commits.
+    // Wait on its order before reading dispatch_jobs in a fresh statement.
+    if (orderId) await tx.query('SELECT 1 FROM orders WHERE id=$1 FOR UPDATE', [orderId]);
     const {
       rows: [job],
-    } = await tx.query<Job>(`
+    } = await tx.query<Job>(
+      `
       SELECT j.order_id,j.attempts,r.lng,r.lat,
         EXISTS(SELECT 1 FROM dispatch_jobs WHERE due_at<=statement_timestamp() OFFSET 24) AS surge
       FROM dispatch_jobs j
       JOIN orders o ON o.id=j.order_id JOIN actors r ON o.restaurant_id=r.id
       WHERE j.due_at <= statement_timestamp() AND o.status='READY' AND o.rider_id IS NULL
-      ORDER BY j.due_at LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED`);
+        AND ($1::uuid IS NULL OR j.order_id=$1)
+      ORDER BY j.due_at LIMIT 1 FOR UPDATE OF o,j SKIP LOCKED`,
+      [orderId ?? null],
+    );
     if (!job) return false;
     const id = job.order_id;
     await tx.query(

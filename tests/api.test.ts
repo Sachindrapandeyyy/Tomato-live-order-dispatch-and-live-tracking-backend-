@@ -5,7 +5,9 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { build } from '../src/app.js';
 import { config } from '../src/config.js';
 import { database, migrate } from '../src/db.js';
+import { dispatchScheduled, type Publish } from '../src/dispatch/scheduled.js';
 import { dispatchOne } from '../src/dispatch/worker.js';
+import { ApiError } from '../src/http.js';
 import type { Order } from '../src/orders/view.js';
 
 const url = new URL(process.env.TEST_DATABASE_URL ?? 'postgres://localhost/missing');
@@ -138,7 +140,18 @@ test('OpenAPI, strict JSON validation, authentication and evaluation flag', asyn
   const spec = (await api.inject('/docs/json')).json();
   assert.ok(spec.paths['/api/orders/{id}/track'].get);
   assert.ok(spec.paths['/api/payments/webhook'].post);
-  assert.equal((await api.inject('/docs')).statusCode, 200);
+  const ui = await api.inject('/docs');
+  assert.equal(ui.statusCode, 200);
+  assert.match(ui.body, /swagger-ui-bundle.js/);
+  for (const asset of [
+    '/docs/static/swagger-ui.css',
+    '/docs/static/swagger-ui-bundle.js',
+    '/docs/init.js',
+  ]) {
+    const response = await api.inject(asset);
+    assert.equal(response.statusCode, 200);
+    assert.ok(response.body.length > 100);
+  }
   const f = await seed();
   for (const [res, code] of [
     [await request('orders'), 404],
@@ -422,6 +435,127 @@ test('readiness reports database unavailability without exposing internal detail
   } finally {
     await instance.close();
   }
+});
+
+test('cold starts serve documentation and liveness even while database setup is unavailable', async (t) => {
+  let available = false;
+  const app = await build(settings, pool, false, {
+    streamLifetimeMs: 1000,
+    enqueue: async () => {},
+    ensureDatabase: async () => {
+      if (!available) throw new Error('private database failure');
+    },
+  });
+  t.after(() => app.close());
+  for (const path of ['/docs', '/docs/json', '/health/live'])
+    assert.equal((await app.inject(path)).statusCode, 200);
+  const probe = await app.inject('/health/ready');
+  assert.equal(probe.statusCode, 503);
+  assert.doesNotMatch(probe.body, /private database failure/);
+  const seedRequest = () =>
+    app.inject({
+      method: 'POST',
+      url: '/api/eval/actors',
+      payload: { riders: 1, customers: 1, restaurants: 1, near, rider_capacity: 1 },
+    });
+  assert.equal((await seedRequest()).statusCode, 503);
+  assert.equal((await pool.query('SELECT * FROM actors')).rowCount, 0);
+  available = true;
+  assert.equal((await app.inject('/health/ready')).statusCode, 200);
+  assert.equal((await seedRequest()).statusCode, 200);
+});
+
+test('serverless READY rolls back on publish failure and never dispatches inline', async (t) => {
+  const f = await seed();
+  const { id } = (await create(f)).json<Order>();
+  await payment(id);
+  await status(id, f.restaurant, 'ACCEPTED');
+  let fail = true;
+  const published: string[] = [];
+  const app = await build({ ...settings, workers: 2 }, pool, false, {
+    streamLifetimeMs: 2000,
+    enqueue: async (key) => {
+      if (fail) throw new ApiError(503, 'QUEUE_UNAVAILABLE', 'Retry');
+      published.push(key);
+    },
+  });
+  t.after(() => app.close());
+  const submit = () =>
+    app.inject({
+      url: `/api/orders/${id}/status`,
+      headers: { authorization: `Bearer ${f.restaurant.token}` },
+      method: 'POST',
+      payload: { status: 'READY' },
+    });
+  assert.equal((await submit()).statusCode, 503);
+  assert.equal((await request(`orders/${id}`, f.customer)).json().status, 'ACCEPTED');
+  assert.equal((await pool.query('SELECT * FROM dispatch_jobs')).rowCount, 0);
+  fail = false;
+  assert.equal((await submit()).statusCode, 200);
+  assert.equal((await submit()).statusCode, 409);
+  assert.deepEqual(published, [id]);
+  await pause(250);
+  assert.equal((await pool.query('SELECT * FROM offers')).rowCount, 0);
+});
+
+test('duplicate queue callbacks target one order, preserve expiry and stop after acceptance', async () => {
+  const f = await seed();
+  await ping(f.first, near.lat);
+  await ping(f.second, near.lat + 0.01);
+  const other = await ready(f);
+  const id = await ready(f);
+  const wakes: Parameters<Publish>[] = [];
+  const run = () =>
+    dispatchScheduled(pool, settings, id, 'original', async (...args) => {
+      wakes.push(args);
+    });
+  await Promise.all([run(), run(), run()]);
+  const initial = await only(f.first);
+  assert.equal(initial.order_id, id);
+  assert.equal(wakes.length, 3);
+  for (const [key, delay, dedup] of wakes) {
+    assert.equal(key, id);
+    assert.ok(delay >= 28 && delay <= 30);
+    assert.equal(dedup, 'follow-original');
+  }
+  await pool.query(
+    "UPDATE offers SET created_at=created_at-interval '31 seconds', expires_at=expires_at-interval '31 seconds'",
+  );
+  await pool.query('UPDATE dispatch_jobs SET due_at=clock_timestamp() WHERE order_id=$1', [id]);
+  assert.equal((await accept(f.first, initial)).statusCode, 409);
+  await run();
+  const replacement = await only(f.second);
+  assert.equal(replacement.order_id, id);
+  assert.equal((await accept(f.second, replacement)).statusCode, 200);
+  wakes.length = 0;
+  await run();
+  assert.equal(wakes.length, 0);
+  assert.deepEqual((await pool.query('SELECT order_id FROM dispatch_jobs')).rows, [{ order_id: other }]);
+});
+
+test('pooled SSE refreshes without LISTEN, closes on budget and resumes from current state', async (t) => {
+  const f = await seed();
+  const { id } = (await create(f)).json<Order>();
+  await payment(id);
+  const app = await build(settings, pool, false, { streamLifetimeMs: 1800, enqueue: async () => {} });
+  t.after(() => app.close());
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  const connect = () =>
+    fetch(`${base}/api/orders/${id}/track`, {
+      headers: { authorization: `Bearer ${f.customer.token}` },
+      signal: AbortSignal.timeout(5000),
+    });
+  const response = await connect();
+  assert.equal(response.status, 200);
+  await pause(100);
+  assert.equal((await status(id, f.restaurant, 'ACCEPTED')).statusCode, 200);
+  const frames = await response.text();
+  assert.match(frames, /"status":"PLACED"/);
+  assert.match(frames, /"status":"ACCEPTED"/);
+  await status(id, f.restaurant, 'CANCELLED');
+  const latest = await (await connect()).text();
+  assert.match(latest, /"status":"CANCELLED"/);
+  assert.doesNotMatch(latest, /"status":"PLACED"/);
 });
 
 test('20 racing creates share one order and reject payload drift', async () => {

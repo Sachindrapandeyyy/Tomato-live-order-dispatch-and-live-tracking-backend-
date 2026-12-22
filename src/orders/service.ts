@@ -79,7 +79,13 @@ export function validateTransition(order: OrderRow, actor: Actor, target: Status
   if (!kitchen && !order.rider_id) conflict('A rider must accept the offer first');
 }
 
-export function transition(pool: Pool, actor: Actor, id: string, target: Status) {
+export function transition(
+  pool: Pool,
+  actor: Actor,
+  id: string,
+  target: Status,
+  enqueue?: (orderId: string) => Promise<void>,
+) {
   return transaction(pool, async (tx) => {
     const order = await lockOrder(tx, id);
     validateTransition(order, actor, target);
@@ -95,6 +101,10 @@ export function transition(pool: Pool, actor: Actor, id: string, target: Status)
       await tx.query('DELETE FROM dispatch_jobs WHERE order_id=$1', [id]);
     }
     await record(tx, id, target, actor);
-    return snapshot(tx, id, actor);
+    const result = await snapshot(tx, id, actor);
+    // In push mode the consumer takes this same order lock. Early delivery waits
+    // for commit, and a publish failure rolls back READY with the job.
+    if (target === 'READY' && enqueue) await enqueue(order.id);
+    return result;
   });
 }

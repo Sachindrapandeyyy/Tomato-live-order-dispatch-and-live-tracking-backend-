@@ -1,4 +1,4 @@
-export function config(env: NodeJS.ProcessEnv = process.env) {
+export function config(env: NodeJS.ProcessEnv = process.env, options?: { deferDatabase: boolean }) {
   function required(key: string, min = 1) {
     const value = env[key]?.trim();
     if (!value || value.length < min) throw new Error(`${key} must have at least ${min} characters`);
@@ -16,7 +16,7 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
   }
   const radius = integer('DISPATCH_RADIUS_M', 5000, 100, 50000);
   return {
-    url: required('DATABASE_URL'),
+    url: options?.deferDatabase ? (env.DATABASE_URL?.trim() ?? '') : required('DATABASE_URL'),
     jwtSecret: required('JWT_SECRET', 32),
     webhookSecret,
     evaluation,

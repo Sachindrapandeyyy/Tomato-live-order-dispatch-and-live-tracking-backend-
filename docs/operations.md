@@ -24,7 +24,7 @@ The admin CLI requires database and signing-key access. It creates an admin row 
 
 | Variable | Default or requirement |
 | --- | --- |
-| `DATABASE_URL` | Required PostgreSQL connection URI. A direct or session-pooled connection is needed for LISTEN |
+| `DATABASE_URL` | Required PostgreSQL URI. Docker needs a direct or session-pooled connection for LISTEN. Vercel supports a transaction pooler |
 | `TEST_DATABASE_URL` | Disposable database ending in `_test`. Tests create and drop only their own random schema |
 | `POSTGRES_PASSWORD` | Generated for local Compose. Use URL-safe characters in this profile |
 | `JWT_SECRET` | Required, at least 32 characters. The setup script generates 48 random bytes |
@@ -37,6 +37,30 @@ The admin CLI requires database and signing-key access. It creates an admin row 
 | `OPENAI_API_KEY`, `SUPPORT_MODEL` | Optional tool selection. Default model `gpt-4.1-mini`. Omit the key for offline operation |
 
 The evaluation route has a separate 30 requests/minute limit per IP. Support allows 60/minute per actor. The in-memory limiter resets on restart. For a fleet, set a shared limit at the ingress. Under a reverse proxy, the API sees the proxy IP for anonymous traffic.
+
+## Deploy on Vercel
+
+Use a separate project and isolated database for evaluation. Anyone with the test secret can sign mock payments. Never use this profile with real customer data or live money.
+
+1. Link the repository root with `vercel link`. Use Node 24 and the settings in [vercel.json](../vercel.json). The API and the worker run separately. Keep the function region close to the database.
+2. Connect a PostgreSQL database, for example Neon, to **Production**. Set `DATABASE_URL` to its pooled TLS URI. Use a role allowed to apply the [SQL migrations](../db). The first readiness check or data request migrates under a PostgreSQL advisory lock. Each warm function shares a pool of up to eight connections.
+3. In the project's environment settings add a fresh, private `JWT_SECRET` of at least 32 characters. For the challenge only, set `ENABLE_EVAL=true` and `WEBHOOK_SECRET=whsec_aiopen_r2_test`. Use a private webhook secret and disable evaluation elsewhere. Keep preview databases, secrets and queues isolated from production.
+4. Run `vercel deploy --prod` from the project root after any environment change. Check [Queues](https://vercel.com/docs/queues/quickstart) for the `tomato-dispatch` topic and the consumer at `api/dispatch.ts`. This function receives queue callbacks. Keep its path outside the Fastify rewrite.
+5. Check `/docs/json`, `/health/live` and `/health/ready`. The first two work before database connection. A `503 NOT_READY` means data requests are unavailable. A successful readiness probe verifies the schema and database connection. Run the following end-to-end check against a dedicated evaluation deployment to verify queue delivery and SSE too.
+
+```sh
+BASE_URL=https://your-project.vercel.app npm run demo
+```
+
+In PowerShell use `$env:BASE_URL = 'https://your-project.vercel.app'` and run `npm run demo`. The script expects an isolated fleet and the matching test secret. Wait 60 seconds between runs for previous riders to go offline.
+
+### Hosted dispatch and tracking
+
+- The API locks the order, writes the job and publishes its ID. If publication fails, the transaction rolls back with `503 QUEUE_UNAVAILABLE`. Retry the transition. A worker that arrives before commit waits for the same order lock and then reads the committed job.
+- The consumer runs the same SQL reservation transaction as the Docker workers. A delayed message wakes it at the pending offer deadline. Acceptance and cancellation delete the job. Late or duplicated callbacks check PostgreSQL before doing work. Message delivery latency can delay the next offer but cannot extend the 30-second window.
+- Empty searches use a minimum one-second delay, rising to 10 seconds after 30 attempts and 60 seconds after 120 attempts. Monitor queue retries and overdue rows. If a delivery expires during a prolonged outage, republish the affected order ID to the queue after recovery. Running the native worker against the same database can also drain due jobs.
+- A transaction pooler cannot preserve a LISTEN session. Active streams refresh every 750 ms and send changed snapshots. The stream ends after 270 seconds, before the [function deadline](https://vercel.com/docs/functions/limitations). Reconnect using the same bearer token while valid. The first frame restores current state. Polling cost scales with active streams. Budget queue usage, database connections and function time before sustained traffic.
+- Rate limits are per warm instance. Use a shared ingress policy when enforcing a global quota. Local benchmark numbers describe the Docker or native profile only.
 
 ## Deploy the image
 

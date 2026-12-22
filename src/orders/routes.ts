@@ -4,7 +4,7 @@ import { type Api, allow, byId, coords, errors, id, money, object } from '../htt
 import { place, transition } from './service.js';
 import { orderSchema, snapshot, statusSchema } from './view.js';
 
-export function orders(api: Api, pool: Pool) {
+export function orders(api: Api, pool: Pool, enqueue?: (orderId: string) => Promise<void>) {
   const all = allow('customer', 'restaurant', 'admin', 'rider');
   const response = { 200: orderSchema, ...errors };
   api.post(
@@ -54,6 +54,6 @@ export function orders(api: Api, pool: Pool) {
         response,
       },
     },
-    (req) => transition(pool, req.user, req.params.id, req.body.status),
+    (req) => transition(pool, req.user, req.params.id, req.body.status, enqueue),
   );
 }

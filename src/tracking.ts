@@ -7,10 +7,10 @@ type Subscription = { refresh: () => void; end: () => void };
 
 // One dedicated LISTEN connection per API process. Notifications are hints,
 // never a source of truth. A fresh read also heals missed updates on reconnect.
-export async function tracking(api: Api, pool: Pool, url: string) {
+export async function tracking(api: Api, pool: Pool, url: string, streamLifetimeMs?: number) {
   const subscribers = new Map<string, Set<Subscription>>();
   let stopped = false;
-  let client: Client;
+  let client: Client | undefined;
   let retry: NodeJS.Timeout | undefined;
 
   function scheduleReconnect() {
@@ -41,12 +41,14 @@ export async function tracking(api: Api, pool: Pool, url: string) {
     await connection.query('LISTEN tracking');
     for (const group of subscribers.values()) for (const sub of group) sub.refresh();
   }
-  await listen();
+  // A transaction pooler cannot preserve LISTEN across serverless invocations.
+  // Only active streams poll snapshots in that mode.
+  if (!streamLifetimeMs) await listen();
   api.addHook('preClose', async () => {
     stopped = true;
     clearTimeout(retry);
     for (const group of subscribers.values()) for (const sub of group) sub.end();
-    await client.end();
+    await client?.end();
   });
 
   api.get(
@@ -64,6 +66,7 @@ export async function tracking(api: Api, pool: Pool, url: string) {
       },
     },
     async (req, reply) => {
+      const started = Date.now();
       const initial = await snapshot(pool, req.params.id, req.user);
       // Notifications use PostgreSQL's canonical lowercase UUID spelling.
       const id = initial.id;
@@ -91,6 +94,7 @@ export async function tracking(api: Api, pool: Pool, url: string) {
         if (closed) return;
         closed = true;
         clearInterval(heartbeat);
+        clearInterval(poll);
         clearTimeout(expiry);
         clearTimeout(gpsExpiry);
         group.delete(subscription);
@@ -132,10 +136,12 @@ export async function tracking(api: Api, pool: Pool, url: string) {
       const subscription = { refresh, end };
       group.add(subscription);
       stream.once('close', end);
-      const expiry = setTimeout(end, expiresAt - Date.now());
+      const deadline = streamLifetimeMs ? Math.min(expiresAt, started + streamLifetimeMs) : expiresAt;
+      const expiry = setTimeout(end, Math.max(1, deadline - Date.now()));
+      const poll = streamLifetimeMs ? setInterval(refresh, 750) : undefined;
       const heartbeat = setInterval(() => {
         write(stream, ': heartbeat\n\n');
-        void refresh();
+        if (!poll) void refresh();
       }, 10000);
       send(initial);
       await refresh(); // close the gap between the first read and subscription
