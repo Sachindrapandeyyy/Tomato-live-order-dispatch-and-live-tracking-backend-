@@ -7,7 +7,7 @@
 
 Tomato assigns ready food orders to nearby riders and streams delivery progress to customers. A background worker selects the rider. PostgreSQL reserves capacity, enforces the offer deadline and prevents duplicate assignments when workers race.
 
-**[Live API docs](https://tomato-dispatch.vercel.app/docs)** · [OpenAPI JSON](https://tomato-dispatch.vercel.app/docs/json) · [Readiness](https://tomato-dispatch.vercel.app/health/ready) · [Quick start](#run-locally) · [Architecture](ARCHITECTURE.md) · [Operations](docs/operations.md)
+**[Live API docs](https://tomato-dispatch.vercel.app/docs)** · [OpenAPI JSON](https://tomato-dispatch.vercel.app/docs/json) · [Readiness](https://tomato-dispatch.vercel.app/health/ready) · [Quick start](#run-locally) · [Test logins](#test-logins) · [Feature status](#feature-status) · [AI usage log](#ai-usage-log) · [Architecture](ARCHITECTURE.md) · [Operations](docs/operations.md)
 
 | Delivery rule | Default behavior |
 | --- | --- |
@@ -45,7 +45,7 @@ DELIVERED  paid=true   assigned=true   eta_seconds=0
 
 These are example snapshots for the demo coordinates. Payment leaves the order `PLACED` until the restaurant accepts it. The rider's acceptance sets `rider_id` while the order stays `READY` until pickup.
 
-`npm run setup` generates local secrets and preserves any existing `.env`. Compose binds the API to `127.0.0.1:3000` and PostgreSQL to `127.0.0.1:54329`. Use `docker compose down` to stop both services and keep the database volume. For native development, start only the database with `docker compose up -d --wait postgres` and run `npm run dev`.
+`npm run setup` reads [`.env.example`](.env.example), generates a local database password and JWT signing key and preserves any existing `.env`. Compose binds the API to `127.0.0.1:3000` and PostgreSQL to `127.0.0.1:54329`. Use `docker compose down` to stop both services and keep the database volume. For native development, start only the database with `docker compose up -d --wait postgres` and run `npm run dev`.
 
 > [!IMPORTANT]
 > The hosted demo and local setup use **evaluation mode**. Anyone can create test actors and sign mock payments using the public test secret. Use synthetic data only. Before handling private data, disable `ENABLE_EVAL`, replace `WEBHOOK_SECRET` and review the [deployment boundaries](docs/operations.md#deployment-boundaries).
@@ -54,9 +54,20 @@ These are example snapshots for the demo coordinates. Payment leaves the order `
 
 The hosted base URL is `https://tomato-dispatch.vercel.app`. Paths below include the `/api` prefix. Send JSON with `Content-Type: application/json` and authenticate with `Authorization: Bearer <token>`. Amounts are positive integers in minor units. Timestamps use UTC. Coordinates are decimal degrees.
 
-### Create evaluation actors
+### Test logins
 
-`POST /api/eval/actors` is available when `ENABLE_EVAL=true`. It issues 24-hour JWTs. Use **Authorize** in [local Swagger UI](http://127.0.0.1:3000/docs) to switch roles. Tokens are specific to the environment that issued them.
+Use `POST /api/eval/actors` with `ENABLE_EVAL=true` to create test accounts. Each response contains fresh bearer tokens valid for 24 hours. No shared password or registration is needed.
+
+**On the hosted API**, open [Swagger UI](https://tomato-dispatch.vercel.app/docs) in a private window. Expand `POST /api/eval/actors`, select **Try it out**, paste the JSON from the example below and execute. Copy one returned `token` into **Authorize** without the `Bearer` prefix. Log out in Swagger before switching roles. Tokens only work in the environment that issued them.
+
+| Role | Credentials | First check |
+| --- | --- | --- |
+| Customer | `customers[0].token` | Place an order using `restaurants[0].id` and a fresh idempotency key. |
+| Restaurant | `restaurants[0].token` | Accept the paid order and mark it ready. |
+| Rider | `riders[0].token` | Send GPS for `riders[0].id` and check that rider’s offers. |
+| Admin | In your own Compose environment run `docker compose exec api npm run admin` for a one-hour token. | Inspect a local order through `GET /api/admin/orders/:id/delay`. The public actor hook cannot create admins. |
+
+The following example uses the local API. The JSON after `-d` is the request body for Swagger. For a complete signed order and tracking session, run `npm run demo`.
 
 ```sh
 curl -sS http://127.0.0.1:3000/api/eval/actors \
@@ -202,6 +213,27 @@ A restaurant request writes a durable job. A separate worker finds the nearest e
 - [How a 30-second timeout moves the offer to another rider](ARCHITECTURE.md#deadlines-and-reassignment)
 - [How GPS writes, batching and ETA scale](ARCHITECTURE.md#location-and-routing)
 - [Docker and Vercel deployment guide](docs/operations.md)
+
+## Feature status
+
+| Area | Status and evidence | Boundary |
+| --- | --- | --- |
+| Orders, roles and mock payments | Live. [API tests](tests/api.test.ts) cover ownership, concurrent retries, invalid transitions and payment replay. | The mock provider handles successful payments only. |
+| Dispatch and GPS | Live. [Two-process tests](tests/replicas.ts) audit capacity and assignment. [Live runs](#measured-on-vercel) used 100 riders. | Sustained peak traffic still needs a longer test. |
+| Tracking and support | Live. [Demo](scripts/demo.ts) follows a delivery through SSE and asks support for the current status. | ETA uses a route estimate. Clients must reconnect when a Vercel stream closes. |
+| Batching, surge and rate limits | Live. [Integration tests](tests/api.test.ts) cover the two-order route, wider search radius and shared support quota. | General HTTP rate limits apply per instance. |
+
+## AI usage log
+
+The developer supplied the brief, chose the deployment target and requested repeated checks against the scoring criteria. OpenAI Codex generated substantial implementation, tests and documentation and ran the deployment and verification commands. The entries below summarize the work and how the results were checked. Dates use IST.
+
+| Date | Development work with Codex | Verification |
+| --- | --- | --- |
+| 21 Dec 2026 | Implemented the API, PostgreSQL schema, worker, tracking and support. Reviewed rider rotation, stale GPS and racing claims. | Exercised concurrent workers and independent API processes against PostgreSQL. |
+| 22 Dec 2026 | Adapted the worker to Vercel Queues, fixed dispatch publication and shared support quotas, and handled empty acceptance requests. | Tested signed payments, delayed offers and streaming on Vercel. Ran the [paced and burst simulations](#measured-on-vercel). |
+| 23 Dec 2026 | Documented architecture and test access. Checked the public repository from a clean clone. | Ran the automated suite, compared the documented routes with live OpenAPI and verified 300 customer reads after a fresh simulation. |
+
+**AI in the running service.** The [question classifier](src/support/router.ts) selects `track_order` or `explain_delay`. The [server](src/support/routes.ts) checks ownership and reads the actual order. The public evaluation uses the local classifier. The optional remote model path was tested with a simulated provider response.
 
 ## Tests and load results
 

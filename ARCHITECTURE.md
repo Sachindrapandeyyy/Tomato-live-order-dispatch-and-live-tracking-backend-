@@ -4,7 +4,7 @@
 
 When several workers see the same rider, **PostgreSQL decides who gets the last free slot**. The API records the order, workers search for riders, and customers read the committed result through HTTP or Server-Sent Events.
 
-[Runtime](#runtime-topology) · [State](#state-and-ownership) · [Dispatch](#concurrent-dispatch) · [Timeouts](#deadlines-and-reassignment) · [GPS and routes](#location-and-routing) · [Tracking](#live-tracking) · [Support](#support-and-delay-classification)
+[Runtime](#runtime-topology) · [State](#state-and-ownership) · [Data model](#data-model) · [Trade-offs](#trade-offs) · [Dispatch](#concurrent-dispatch) · [Timeouts](#deadlines-and-reassignment) · [GPS and routes](#location-and-routing) · [Tracking](#live-tracking) · [Support](#support-and-delay-classification)
 
 Three rules guide the design.
 
@@ -74,6 +74,26 @@ The diagram shows ordinary actors. An admin may perform the same transitions und
 - **Rider acceptance** changes the offer from `PENDING` to `ACCEPTED` and sets `orders.rider_id`. The order stays `READY` until pickup.
 - **Expiry** changes the offer to `EXPIRED`. The order stays eligible for a new offer with a new ID.
 - **Cancellation or delivery** changes the active offer to `CANCELLED` or `COMPLETED` and releases its slot. Cancellation closes at pickup.
+
+### Data model
+
+```mermaid
+erDiagram
+    actors ||--o{ orders : places
+    actors ||--o{ orders : prepares
+    actors |o--o{ orders : delivers
+    actors ||--o{ rider_slots : owns
+    actors ||--o| locations : reports
+    actors ||--o| support_limits : consumes
+    actors ||--o{ order_history : records
+    orders ||--|{ order_history : transitions
+    orders ||--o| payment_events : receives
+    orders ||--o| dispatch_jobs : queues
+    orders ||--o{ offers : attempts
+    rider_slots ||--o{ offers : reserves
+```
+
+The three relationships from `actors` to `orders` correspond to `customer_id`, `restaurant_id` and the optional `rider_id`. A slot can appear in many historical offers. Only one can be pending or accepted at a time.
 
 ### Persistent invariants
 
@@ -229,6 +249,15 @@ The API supplies the authenticated actor and requested order ID. Both `track_ord
 | Delivered or cancelled | `CLOSED` |
 
 The admin delay endpoint uses the same rules. The [support quota](src/support/quota.ts) serializes updates to one counter per actor, so requests across instances share 60 questions per minute. General HTTP and evaluation limits are per instance.
+
+## Trade-offs
+
+| Decision | Benefit | Cost and when to revisit |
+| --- | --- | --- |
+| Keep rider positions and reservations in PostgreSQL | A worker can check freshness and reserve a slot in one transaction. | Each moving rider updates a spatial index. Measure write latency and index churn before introducing a separate location store. |
+| Reserve capacity when issuing an offer | A rider can accept every outstanding offer without exceeding capacity. | An unanswered offer can hold a slot for 30 seconds. Monitor expiry rates and time to the next rider. |
+| Poll snapshots for Vercel streams | A reconnect can recover current state without a dedicated database listener. | Read volume grows with open streams. Measure reads per second and pool wait time before moving to a persistent delivery gateway. |
+| Compute ETA from the ordered stops | Both customers and the rider see the same route estimate. | Traffic and road restrictions can change arrival times. Compare predictions with actual delivery timestamps before adding a routing provider. |
 
 ## Capacity and verification
 
