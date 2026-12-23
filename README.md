@@ -231,7 +231,7 @@ The developer supplied the brief, chose the deployment target and requested repe
 | --- | --- | --- |
 | 21 Dec 2026 | Implemented the API, PostgreSQL schema, worker, tracking and support. Reviewed rider rotation, stale GPS and racing claims. | Exercised concurrent workers and independent API processes against PostgreSQL. |
 | 22 Dec 2026 | Adapted the worker to Vercel Queues, fixed dispatch publication and shared support quotas, and handled empty acceptance requests. | Tested signed payments, delayed offers and streaming on Vercel. Ran the [paced and burst simulations](#measured-on-vercel). |
-| 23 Dec 2026 | Documented architecture and test access. Checked the public repository from a clean clone. | Ran the automated suite, compared the documented routes with live OpenAPI and verified 300 customer reads after a fresh simulation. |
+| 23 Dec 2026 | Documented test access and architecture. Added regression tests for a shared payment event, a late rider racing a replacement, and the evaluation quota. Isolated each test's server state. | Checked a clean clone and the live OpenAPI contract. Repeated the paced simulation and verified all 300 customer reads. |
 
 **AI in the running service.** The [question classifier](src/support/router.ts) selects `track_order` or `explain_delay`. The [server](src/support/routes.ts) checks ownership and reads the actual order. The public evaluation uses the local classifier. The optional remote model path was tested with a simulated provider response.
 
@@ -241,7 +241,7 @@ Run the checks from the repository root after starting Compose. The test suites 
 
 | Command | What it verifies |
 | --- | --- |
-| `npm run check` | Biome, strict TypeScript and 36 [automated tests](tests) covering the domain, HTTP API and hosted entry point. |
+| `npm run check` | Biome, strict TypeScript and 39 [automated tests](tests) covering the domain, HTTP API and hosted entry point. |
 | `npm run test:replicas` | Two processes serving alternating requests. Audits 501 deliveries, receipts, histories, offers and remaining jobs. |
 | `npm run simulate` | Default workload of 200 orders and 100 moving riders. |
 | `npm run simulate -- 300 100` | Burst with up to 20 concurrent order producers and 400 ms inbox polling. |
@@ -251,13 +251,14 @@ Use an isolated evaluation database. Wait at least 60 seconds after the previous
 
 ### Measured on Vercel
 
-On 22 December 2026, the following runs used [revision 2b75251](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/tree/2b752515cc0a48ad1f5fa7606317e34330251974), 100 moving riders, capacity two and a 120-second deadline. The [simulator](scripts/simulate.ts) races two accept requests per offer and holds each simulated delivery for five seconds.
+These December 2026 runs used [revision 2b75251](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/tree/2b752515cc0a48ad1f5fa7606317e34330251974), 100 moving riders, capacity two and a 120-second deadline. The [simulator](scripts/simulate.ts) races two accept requests per offer and holds each simulated delivery for five seconds.
 
-| Workload | Delivered | Elapsed | READY to accept p50 / p95 | Rejected duplicate claims | Peak load |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Paced | 300 / 300 | 112.531 s | 1.115 s / 1.539 s | 300 | 2 |
-| Burst | 300 / 300 | 20.507 s | 0.863 s / 2.850 s | 300 | 2 |
+| Date (IST) | Workload | Delivered | Elapsed | READY to accept p50 / p95 | Rejected duplicate claims | Peak load |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 22 Dec | Paced | 300 / 300 | 112.531 s | 1.115 s / 1.539 s | 300 | 2 |
+| 22 Dec | Burst | 300 / 300 | 20.507 s | 0.863 s / 2.850 s | 300 | 2 |
+| 23 Dec | Paced | 300 / 300 | 112.997 s | 1.077 s / 1.543 s | 300 | 2 |
 
-Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 600 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
+Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 900 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
 
 [Architecture](ARCHITECTURE.md) · [Configuration](docs/operations.md#configuration) · [CI workflow](.github/workflows/ci.yml) · [Apache License 2.0](LICENSE)

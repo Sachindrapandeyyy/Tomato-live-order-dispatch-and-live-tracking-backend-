@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
-import { after, before, beforeEach, test } from 'node:test';
+import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { setTimeout as pause } from 'node:timers/promises';
 import { build } from '../src/app.js';
 import { config } from '../src/config.js';
@@ -29,14 +29,17 @@ before(async () => {
   await pool.query(`CREATE SCHEMA ${schema}`);
   await migrate(pool);
   await migrate(pool);
-  api = await build(settings, pool);
-  origin = await api.listen({ port: 0, host: '127.0.0.1' });
 });
 beforeEach(async () => {
   await pool.query('TRUNCATE actors CASCADE');
+  // Isolate in-memory quotas and tracking subscriptions as well as database rows.
+  api = await build(settings, pool);
+  origin = await api.listen({ port: 0, host: '127.0.0.1' });
+});
+afterEach(async () => {
+  await api?.close();
 });
 after(async () => {
-  await api?.close();
   await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
   await pool.end();
 });
@@ -190,6 +193,18 @@ test('OpenAPI, strict JSON validation, authentication and evaluation flag', asyn
   } finally {
     await locked.close();
   }
+});
+
+test('the evaluation hook limits each client to 30 requests per minute', async () => {
+  const payload = { riders: 0, restaurants: 0, customers: 0, near, rider_capacity: 2 };
+  for (let i = 0; i < 30; i++) {
+    const result = await request('eval/actors', undefined, payload);
+    assert.equal(result.statusCode, 200, result.body);
+  }
+  const limited = await request('eval/actors', undefined, payload);
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.json().error.code, 'RATE_LIMITED');
+  assert.equal((await api.inject('/health/live')).statusCode, 200);
 });
 
 test('offer rotation reaches every eligible rider before reusing a timed out rider', async () => {
@@ -590,6 +605,28 @@ test('signature binds exact bytes, timestamp, amount and event identity before a
   assert.equal((await status(id, f.restaurant, 'READY')).statusCode, 409);
 });
 
+test('a payment event racing across two orders pays only one and leaves the other retryable', async () => {
+  const f = await seed();
+  const a = (await create(f)).json<Order>();
+  const b = (await create({ ...f, customer: f.other })).json<Order>();
+  const event = randomUUID();
+  const [left, right] = await Promise.all([
+    payment(a.id, a.total, event),
+    payment(b.id, b.total, event),
+  ]);
+  assert.deepEqual([left.statusCode, right.statusCode].sort(), [200, 409]);
+  const winner = left.statusCode === 200 ? a : b;
+  const loser = left.statusCode === 200 ? b : a;
+
+  const receipts = await pool.query('SELECT order_id FROM payment_events WHERE id=$1', [event]);
+  assert.deepEqual(receipts.rows, [{ order_id: winner.id }]);
+  assert.equal((await status(winner.id, f.restaurant, 'ACCEPTED')).statusCode, 200);
+  assert.equal((await status(loser.id, f.restaurant, 'ACCEPTED')).statusCode, 409);
+  assert.equal((await payment(loser.id, loser.total, event)).statusCode, 409);
+  assert.equal((await payment(loser.id, loser.total)).statusCode, 200);
+  assert.equal((await status(loser.id, f.restaurant, 'ACCEPTED')).statusCode, 200);
+});
+
 test('nearest live rider wins, expired acceptance fails before worker runs, next rider gets a fresh window', async () => {
   const f = await seed();
   await ping(f.first, 12.971);
@@ -613,6 +650,45 @@ test('nearest live rider wins, expired acceptance fails before worker runs, next
   assert.equal(replacement.order_id, id);
   assert.equal((await accept(f.second, replacement)).statusCode, 200);
   assert.equal((await accept(f.first, offer)).statusCode, 409);
+});
+
+test('an expired offer cannot displace a replacement rider or reclaim a reused slot', async () => {
+  const f = await seed(2, 1);
+  await ping(f.second, near.lat + 0.01);
+  const id = await ready(f);
+  await dispatch();
+  const initial = await only(f.first);
+  await pool.query('UPDATE offers SET expires_at=clock_timestamp() WHERE id=$1', [initial.offer_id]);
+  await pool.query('UPDATE dispatch_jobs SET due_at=clock_timestamp() WHERE order_id=$1', [id]);
+
+  // Race a late client against two deliveries of the same queue message.
+  const wake = () => dispatchOne(pool, settings.radius, settings.surgeRadius, id);
+  const [late] = await Promise.all([accept(f.first, initial), wake(), wake()]);
+  assert.equal(late.statusCode, 409);
+  const next = await only(f.second);
+  assert.equal(next.order_id, id);
+
+  // The first rider's only slot is now reserved for a different order.
+  const other = await ready(f);
+  await dispatch();
+  const reused = await only(f.first);
+  assert.equal(reused.order_id, other);
+  const [stale, replacement, current] = await Promise.all([
+    accept(f.first, initial),
+    accept(f.second, next),
+    accept(f.first, reused),
+  ]);
+  assert.equal(stale.statusCode, 409);
+  assert.equal(replacement.statusCode, 200);
+  assert.equal(current.statusCode, 200);
+  for (const [order, rider] of [
+    [id, f.second],
+    [other, f.first],
+  ] as const) {
+    const view = (await request(`orders/${order}`, f.customer)).json<Order>();
+    assert.equal(view.rider_id, rider.id);
+  }
+  assert.equal((await pool.query('SELECT 1 FROM dispatch_jobs')).rowCount, 0);
 });
 
 test('offline and out-of-radius riders are excluded, and jobs survive an empty search', async () => {
