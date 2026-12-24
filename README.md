@@ -232,6 +232,7 @@ The developer supplied the brief, chose the deployment target and requested repe
 | 21 Dec 2026 | Implemented the API, PostgreSQL schema, worker, tracking and support. Reviewed rider rotation, stale GPS and racing claims. | Exercised concurrent workers and independent API processes against PostgreSQL. |
 | 22 Dec 2026 | Adapted the worker to Vercel Queues, fixed dispatch publication and shared support quotas, and handled empty acceptance requests. | Tested signed payments, delayed offers and streaming on Vercel. Ran the [paced and burst simulations](#measured-on-vercel). |
 | 23 Dec 2026 | Documented test access and architecture. Added regression tests for a shared payment event, a late rider racing a replacement, and the evaluation quota. Isolated each test's server state. | Checked a clean clone and the live OpenAPI contract. Repeated the paced simulation and verified all 300 customer reads. |
+| 24 Dec 2026 | Fixed the simulator so it checks ownership before sending a claim and stops pending work on failure. Added tests for a hosted restart and a model outage during cancellation. | Replayed an unrelated offer against a local test server and confirmed zero claim requests. Ran a paced Vercel simulation and a separate mixed load test on local PostgreSQL. |
 
 **AI in the running service.** The [question classifier](src/support/router.ts) selects `track_order` or `explain_delay`. The [server](src/support/routes.ts) checks ownership and reads the actual order. The public evaluation uses the local classifier. The optional remote model path was tested with a simulated provider response.
 
@@ -241,24 +242,25 @@ Run the checks from the repository root after starting Compose. The test suites 
 
 | Command | What it verifies |
 | --- | --- |
-| `npm run check` | Biome, strict TypeScript and 39 [automated tests](tests) covering the domain, HTTP API and hosted entry point. |
+| `npm run check` | Biome, strict TypeScript and 42 [automated tests](tests) covering the domain, HTTP API, simulator and hosted entry point. |
 | `npm run test:replicas` | Two processes serving alternating requests. Audits 501 deliveries, receipts, histories, offers and remaining jobs. |
 | `npm run simulate` | Default workload of 200 orders and 100 moving riders. |
 | `npm run simulate -- 300 100` | Burst with up to 20 concurrent order producers and 400 ms inbox polling. |
 | `npm run simulate -- 300 100 --paced` | One order every 350 ms over about 105 seconds, with 900 ms inbox polling. |
 
-Use an isolated evaluation database. Wait at least 60 seconds after the previous fleet's last ping or set different `SIM_LAT` and `SIM_LNG` values between simulations. Otherwise, an older rider can receive an offer intended for the new workload.
+Use an isolated evaluation database. Wait at least 60 seconds after the previous fleet's last ping or set different `SIM_LAT` and `SIM_LNG` values between simulations. Otherwise, an older rider can receive an offer intended for the new workload. The [simulator](scripts/simulate.ts) checks each offer against its own orders before accepting it. An unrelated offer stops the run. Requests already committed by the server remain in the evaluation database.
 
 ### Measured on Vercel
 
-These December 2026 runs used [revision 2b75251](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/tree/2b752515cc0a48ad1f5fa7606317e34330251974), 100 moving riders, capacity two and a 120-second deadline. The [simulator](scripts/simulate.ts) races two accept requests per offer and holds each simulated delivery for five seconds.
+These December 2026 runs targeted [server revision 2b75251](https://github.com/Sachindrapandeyyy/Tomato-live-order-dispatch-and-live-tracking-backend-/tree/2b752515cc0a48ad1f5fa7606317e34330251974), 100 moving riders, capacity two and a 120-second deadline. The [simulator](scripts/simulate.ts) races two accept requests per offer and holds each simulated delivery for five seconds.
 
 | Date (IST) | Workload | Delivered | Elapsed | READY to accept p50 / p95 | Rejected duplicate claims | Peak load |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | 22 Dec | Paced | 300 / 300 | 112.531 s | 1.115 s / 1.539 s | 300 | 2 |
 | 22 Dec | Burst | 300 / 300 | 20.507 s | 0.863 s / 2.850 s | 300 | 2 |
 | 23 Dec | Paced | 300 / 300 | 112.997 s | 1.077 s / 1.543 s | 300 | 2 |
+| 24 Dec | Paced | 300 / 300 | 113.433 s | 1.110 s / 1.584 s | 300 | 2 |
 
-Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 900 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
+Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 1,200 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
 
 [Architecture](ARCHITECTURE.md) · [Configuration](docs/operations.md#configuration) · [CI workflow](.github/workflows/ci.yml) · [Apache License 2.0](LICENSE)

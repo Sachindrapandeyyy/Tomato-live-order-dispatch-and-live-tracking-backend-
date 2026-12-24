@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as pause } from 'node:timers/promises';
-import { call, type Offer, type Order, origin, pay, type Seed, status } from './client.js';
+import { createClient, type Offer, type Order, origin, type Seed } from './client.js';
+
+const { call, status, pay } = createClient();
 
 const near = { lat: 19.076, lng: 72.8777 };
 const {

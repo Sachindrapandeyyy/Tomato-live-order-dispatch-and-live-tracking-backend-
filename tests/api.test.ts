@@ -891,6 +891,42 @@ test('support calls scoped tools and reports only observed data, including missi
   assert.doesNotMatch(injected.json().answer, /DELIVERED/);
 });
 
+test('support authorizes before contacting a model and rechecks the order after a provider failure', async (t) => {
+  const f = await seed();
+  const id = await ready(f);
+  const remote = await build({ ...settings, modelKey: 'fixture' }, pool, false, {
+    streamLifetimeMs: 2000,
+    enqueue: async () => {},
+  });
+  t.after(() => remote.close());
+  const ask = (actor: Person) =>
+    remote.inject({
+      method: 'POST',
+      url: '/api/support/ask',
+      headers: { authorization: `Bearer ${actor.token}` },
+      payload: { order_id: id, question: 'Why is it late?' },
+    });
+
+  let cancellation: number | undefined;
+  const provider = t.mock.method(globalThis, 'fetch', async () => {
+    // A real state change during the network round trip must supersede the preflight read.
+    cancellation = (await status(id, f.restaurant, 'CANCELLED')).statusCode;
+    return new Response(null, { status: 503 });
+  });
+  assert.equal((await ask(f.other)).statusCode, 404);
+  assert.equal(provider.mock.callCount(), 0);
+  const response = await ask(f.customer);
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(cancellation, 200);
+  assert.equal(response.statusCode, 200);
+  const result = response.json();
+  assert.equal(result.tool, 'explain_delay');
+  assert.equal(result.status, 'CANCELLED');
+  assert.equal(result.delay_reason, 'CLOSED');
+  assert.equal(result.eta_seconds, null);
+  assert.doesNotMatch(result.answer, /READY/);
+});
+
 test('shared route preserves pickup precedence and agrees with both customer ETAs', async () => {
   const f = await seed();
   await ping(f.second, 14);

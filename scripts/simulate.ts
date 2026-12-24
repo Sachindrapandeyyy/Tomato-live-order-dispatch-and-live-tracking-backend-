@@ -5,15 +5,17 @@ import { setTimeout as pause } from 'node:timers/promises';
 import {
   type Actor,
   Conflict,
-  call,
+  createClient,
   type Offer,
   type Order,
   origin,
-  pay,
   type Rider,
   type Seed,
-  status,
 } from './client.js';
+
+const controller = new AbortController();
+const { call, status, pay } = createClient(controller.signal);
+const wait = (ms: number) => pause(ms, undefined, { signal: controller.signal });
 
 const orderCount = Number(process.argv[2] ?? 200);
 const riderCount = Number(process.argv[3] ?? 100);
@@ -84,6 +86,9 @@ async function drive(rider: Rider, i: number) {
       const { offers } = await call<{ offers: Offer[] }>(`${base}/offers`, rider);
       assert.ok(offers.length + loads.size <= rider.capacity, 'Over-reserved rider');
       for (const { offer_id, order_id: id } of offers) {
+        // A shared evaluation fleet can deliver offers from a different run.
+        const ready = orders.get(id)?.readyAt;
+        assert.ok(ready, 'Found unrelated offer. Use an isolated evaluation database.');
         const claim = () =>
           call<Order>(`${base}/offers/${offer_id}/accept`, rider, {}).catch((err) => {
             if (!(err instanceof Conflict)) throw err;
@@ -95,8 +100,6 @@ async function drive(rider: Rider, i: number) {
         assert.equal(results[0]?.rider_id, rider.id);
         assert.equal(results[0]?.id, id);
         assert.ok(!owners.has(id), 'Duplicate assignment');
-        const ready = orders.get(id)?.readyAt;
-        assert.ok(ready, 'Found unrelated offer. Use an isolated evaluation database.');
         owners.set(id, rider.id);
         latency.push(Date.now() - ready);
         loads.set(id, Date.now() + 5000);
@@ -105,7 +108,7 @@ async function drive(rider: Rider, i: number) {
         await status(id, rider, 'PICKED_UP');
       }
     }
-    await pause(paced ? 900 : 400);
+    await wait(paced ? 900 : 400);
   }
 }
 
@@ -123,7 +126,7 @@ async function run() {
       const restaurant = seed.restaurants[i % seed.restaurants.length];
       assert.ok(restaurant);
       // Pace against one origin so individual HTTP latencies do not accumulate.
-      if (paced) await pause(Math.max(0, started + i * (105000 / orderCount) - Date.now()));
+      if (paced) await wait(Math.max(0, started + i * (105000 / orderCount) - Date.now()));
       await create(customer, restaurant, i);
     }),
     parallel(seed.riders, drive, riderCount),
@@ -168,7 +171,9 @@ async function run() {
     ),
   );
 }
-run().catch((error) => {
+await run().catch((error) => {
+  // Stop paced producers and rider requests before letting the event loop drain.
+  controller.abort();
   console.error(error);
-  process.exit(1);
+  process.exitCode = 1;
 });
