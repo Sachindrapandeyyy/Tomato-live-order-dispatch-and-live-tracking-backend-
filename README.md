@@ -320,5 +320,6 @@ The timer starts before actor creation and stops after the last rider loop finis
 | 23 Dec 2026 | Documented access and trade-offs. Added payment and acceptance races and isolated test servers. | Checked a clean clone, the live contract and 300 customer reads. |
 | 24 Dec 2026 | Fixed simulator ownership checks and cancellation. Added startup and model failure tests. | Confirmed zero unrelated claims. Repeated hosted and local load tests. |
 | 26 Dec 2026 | Added queue and tracking recovery tests. Revised the API walkthrough and architecture. | Verified original offer expiry after retry and one waiting refresh during contention. Checked examples and diagrams against the implementation. |
+| 26 Dec 2026 | Corrected the replica test proxy’s keep-alive headers and guarded Compose cleanup after an early CI failure. | Reproduced a 72-second timeout advertised by a five-second proxy. Added a check against the proxy’s own timeout. |
 
 [Architecture](ARCHITECTURE.md) · [Configuration](docs/operations.md#configuration) · [CI workflow](.github/workflows/ci.yml) · [Apache License 2.0](LICENSE)

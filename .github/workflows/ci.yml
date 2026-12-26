@@ -30,8 +30,9 @@ jobs:
       - run: npm run check
       - run: npm run test:replicas
       - run: npm run setup
-      - run: docker compose config --quiet
+      - id: compose_config
+        run: docker compose config --quiet
       - run: docker compose up --build --wait --wait-timeout 90
       - run: npm run simulate -- 300 100
-      - if: always()
+      - if: always() && steps.compose_config.outcome == 'success'
         run: docker compose down

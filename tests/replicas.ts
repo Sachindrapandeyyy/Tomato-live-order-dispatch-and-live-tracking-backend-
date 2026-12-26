@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { type ChildProcess, fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { createServer, request } from 'node:http';
+import { createServer, type IncomingHttpHeaders, request } from 'node:http';
 import { build } from '../src/app.js';
 import { config } from '../src/config.js';
 import { database, migrate } from '../src/db.js';
@@ -20,6 +20,18 @@ async function serve() {
     await api.close();
     await pool.end();
   });
+}
+
+// Each side of the proxy manages its own connection and HTTP framing.
+// Forwarding Fastify's 72 s keep-alive hint makes clients reuse sockets
+// beyond the proxy's much shorter idle timeout.
+function forwardedHeaders(headers: IncomingHttpHeaders) {
+  const copy = { ...headers };
+  for (const name of headers.connection?.split(',') ?? []) delete copy[name.trim().toLowerCase()];
+  delete copy.connection;
+  delete copy['keep-alive'];
+  delete copy['transfer-encoding'];
+  return copy;
 }
 
 async function checkReplicas() {
@@ -46,14 +58,22 @@ async function checkReplicas() {
     const index = next++ % ports.length;
     counts[index] = (counts[index] ?? 0) + 1;
     const upstream = request(
-      { host, port: ports[index], path: req.url, method: req.method, headers: req.headers },
+      {
+        host,
+        port: ports[index],
+        path: req.url,
+        method: req.method,
+        headers: forwardedHeaders(req.headers),
+      },
       (response) => {
-        res.writeHead(response.statusCode ?? 502, response.headers);
+        res.writeHead(response.statusCode ?? 502, forwardedHeaders(response.headers));
         response.pipe(res);
       },
     );
     upstream.on('error', (err) => res.destroy(err));
-    res.on('close', () => upstream.destroy());
+    res.once('close', () => {
+      if (!res.writableFinished) upstream.destroy();
+    });
     req.pipe(upstream);
   });
 
@@ -71,6 +91,13 @@ async function checkReplicas() {
     const address = proxy.address();
     assert.ok(address && typeof address !== 'string');
     const BASE_URL = `http://${host}:${address.port}`;
+    const health = await fetch(`${BASE_URL}/health/live`);
+    assert.equal(health.status, 200);
+    await health.json();
+    const hint = health.headers.get('keep-alive')?.match(/timeout=(\d+)/i);
+    if (hint) {
+      assert.ok(Number(hint[1]) * 1000 <= proxy.keepAliveTimeout, 'Proxy overstated socket lifetime');
+    }
     for (const [script, args, lat] of [
       ['demo', [], '19.076'],
       ['simulate', ['300', '100'], '22.57'],
