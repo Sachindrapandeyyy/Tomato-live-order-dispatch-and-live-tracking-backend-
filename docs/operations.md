@@ -32,11 +32,11 @@ The admin CLI requires database and signing-key access. It creates an admin row 
 | `ENABLE_EVAL` | Off unless the value is exactly `true`. Local setup enables it |
 | `HOST`, `PORT` | Native server uses `127.0.0.1` and `3000`. The container listens on `0.0.0.0:3000` |
 | `DISPATCH_WORKERS` | Four loops per process. Range 0–16. Use zero for an API-only replica |
-| `DISPATCH_RADIUS_M`, `SURGE_RADIUS_M` | 5000 and 7500 metres. Set equal to enforce one hard radius |
+| `DISPATCH_RADIUS_M`, `SURGE_RADIUS_M` | Local setup and Compose use 5000 and 7500 metres. If the surge radius is unset in Node, it defaults to 1.5 times the base radius, capped at 50,000 metres. Set equal values for a fixed radius |
 | `RATE_LIMIT_PER_MINUTE` | 1200 requests per actor or anonymous IP, per process |
 | `OPENAI_API_KEY`, `SUPPORT_MODEL` | Optional tool selection. Default model `gpt-4.1-mini`. Omit the key for offline operation |
 
-The evaluation route has a separate 30 requests/minute limit per IP. General and evaluation limits are local to each process. Under a reverse proxy the API can see the proxy IP for anonymous traffic. Apply a shared ingress policy for fleet-wide IP limits. Support uses a [PostgreSQL counter](../src/support/quota.ts) per actor shared across all instances. Each one-minute window starts on the first question and permits 60 requests. Rejected attempts cannot extend it.
+The evaluation route allows 30 requests per minute per IP. General and evaluation limits are local to each process. Under a reverse proxy the API can see the proxy IP for anonymous traffic. Apply a shared ingress policy for fleet-wide IP limits. Support uses a [PostgreSQL counter](../src/support/quota.ts) per actor shared across all instances. Each one-minute window starts on the first question and permits 60 requests. Rejected attempts cannot extend it.
 
 ## Deploy on Vercel
 
@@ -52,12 +52,12 @@ Use a separate project and isolated database for evaluation. Anyone with the tes
 BASE_URL=https://your-project.vercel.app npm run demo
 ```
 
-In PowerShell use `$env:BASE_URL = 'https://your-project.vercel.app'` and run `npm run demo`. The script expects an isolated fleet and the matching test secret. Wait 60 seconds between runs for previous riders to go offline.
+In PowerShell use `$env:BASE_URL = 'https://your-project.vercel.app'` and run `npm run demo`. The script expects an isolated fleet and the matching test secret. Wait 60 seconds between runs for previous riders to go offline. After testing a remote deployment, clear the override with `Remove-Item Env:BASE_URL` in PowerShell or `unset BASE_URL` in a POSIX shell before running local simulations.
 
 ### Hosted dispatch and tracking
 
-- The API locks the order, writes the job and publishes its ID through the deployment-pinned QueueClient. Keep old consumers available until their delayed messages have drained. If publication fails, the transaction rolls back with `503 QUEUE_UNAVAILABLE`. Retry the transition. A worker that arrives before commit waits for the same order lock and then reads the committed job.
-- The consumer runs the same SQL reservation transaction as the Docker workers. A delayed message wakes it at the pending offer deadline. Acceptance and cancellation delete the job. Late or duplicated callbacks check PostgreSQL before doing work. Message delivery latency can delay the next offer but cannot extend the 30-second window.
+- The API locks the order, writes the job and publishes its ID through the deployment-pinned QueueClient. Keep old consumers available until their delayed messages have drained. If initial publication fails, the transaction rolls back with `503 QUEUE_UNAVAILABLE`. Retry the transition. If the response is lost, read the order first. A worker that arrives before commit waits for the same order lock and then reads the committed job.
+- The consumer runs the same SQL reservation transaction as the Docker workers. The consumer requests a follow-up for the pending offer deadline. If scheduling fails after the reservation commits, callback redelivery uses the original expiry. Acceptance and cancellation delete the job. Late or duplicated callbacks check PostgreSQL before doing work. Message delivery latency can delay the next offer but cannot extend the 30-second window.
 - Empty searches use a minimum one-second delay, rising to 10 seconds after 30 attempts and 60 seconds after 120 attempts. Monitor queue retries and overdue rows. If a delivery expires during a prolonged outage, republish the affected order ID to the queue after recovery. Running the native worker against the same database can also drain due jobs.
 - A transaction pooler cannot preserve a LISTEN session. Active streams refresh every 750 ms and send changed snapshots. The stream ends after 270 seconds, before the [function deadline](https://vercel.com/docs/functions/limitations). Reconnect using the same bearer token while valid. The first frame restores current state. Polling cost scales with active streams. Budget queue usage, database connections and function time before sustained traffic.
 - The 60-question support quota is shared across warm instances. General HTTP limits are per instance. Monitor the oldest due job across rollouts as well as API readiness.
@@ -74,14 +74,21 @@ Migrations run in filename order inside an advisory-locked transaction. Add a nu
 
 ## Observe and troubleshoot
 
-Fastify emits JSON request logs with request IDs. Match `error.request_id` from a failed response to its log entry. Use the following reads against the application database during load tests.
+Fastify emits JSON request logs with request IDs. Match `error.request_id` from a failed response to its log entry. Use the following read-only checks against the application database. Readiness checks the database connection. A growing backlog can still indicate stalled queue delivery.
 
 ```sql
 -- A growing oldest due age indicates worker lag or repeated failure.
 SELECT count(*) AS due, now() - min(due_at) AS oldest_due
 FROM dispatch_jobs WHERE due_at <= now();
 
--- Distinguish a fleet shortage from slow acceptance.
+-- Find overdue jobs with their retry counts and any pending reservation.
+SELECT j.order_id, j.attempts, now() - j.due_at AS overdue, o.expires_at
+FROM dispatch_jobs j
+LEFT JOIN offers o ON o.order_id = j.order_id AND o.state = 'PENDING'
+WHERE j.due_at <= now()
+ORDER BY j.due_at LIMIT 20;
+
+-- Count fresh rider locations and inspect recent offer outcomes.
 SELECT count(*) AS online
 FROM locations WHERE seen_at > now() - interval '60 seconds';
 
@@ -105,12 +112,12 @@ GROUP BY a.id HAVING count(*) > a.capacity;
 | Late accept returns 409 | Read the inbox again. A new offer always has a new ID |
 | Webhook returns 401 | Compare exact UTF-8 bytes, clock skew, signature header and environment secret |
 | SSE is quiet | Check the initial frame, heartbeat, proxy buffering, owner token and LISTEN connection |
-| ETA is null | Check assignment, a GPS ping within 60 seconds and terminal status |
+| ETA is null | Check assignment and GPS freshness. Cancelled orders have a null ETA, delivered orders have zero |
 
 ## Deployment boundaries
 
 - At 50,000 orders/day, daily mean arrival is about 0.58 orders/s. Peak traffic and active rider count determine sizing. A fleet of 1,000 riders at five-second intervals produces about 200 upserts/s. Benchmark peak writes, index churn, database CPU, autovacuum, queue lag and SSE fan-out on the intended hardware.
-- Budget up to 24 pool connections plus one dedicated LISTEN connection per process. SQL notifications contain order IDs only. Each subscriber reads an authorized snapshot. Large fan-out can benefit from sharing reads per order per process.
+- Budget up to 24 pool connections plus one dedicated LISTEN connection per native process. Hosted instances each use a pool of up to eight and poll active streams. SQL notifications contain order IDs only. Each subscriber reads an authorized snapshot. Large fan-out can benefit from sharing reads per order per process.
 - Prices are customer-supplied for the exercise. A commercial checkout needs server-authoritative pricing, payment reconciliation and refund handling. The mock provider has only a success event.
 - Actor issuance and expiring bearer tokens cover the exercise. A production identity service would manage login, renewal and revocation. Rider coordinates are self-reported. The ETA uses geometric distance and assumptions about travel, with no traffic feed.
 - When a model key is configured, the question text goes to the model provider. Tomato supplies no separate order record, GPS or credentials to the model. Tool selection falls back locally on error or after three seconds. Do not put sensitive details in questions.

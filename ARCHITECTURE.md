@@ -1,37 +1,38 @@
-# Tomato architecture
+# How Tomato dispatches and tracks an order
 
 [API and quick start](README.md) · [Operations and recovery](docs/operations.md) · [Schema](db) · [Tests](tests)
 
-When several workers see the same rider, **PostgreSQL decides who gets the last free slot**. The API records the order, workers search for riders, and customers read the committed result through HTTP or Server-Sent Events.
+The API records a ready order, a worker reserves a rider slot, and the rider accepts the offer. These steps use separate transactions. The worker releases its locks before the rider sees the offer, so the 30-second decision window never ties up a connection.
 
-[Runtime](#runtime-topology) · [State](#state-and-ownership) · [Data model](#data-model) · [Trade-offs](#trade-offs) · [Dispatch](#concurrent-dispatch) · [Timeouts](#deadlines-and-reassignment) · [GPS and routes](#location-and-routing) · [Tracking](#live-tracking) · [Support](#support-and-delay-classification)
+| Design question | Short answer |
+| --- | --- |
+| [Can two riders get the same order?](#concurrent-dispatch) | A unique index allows one active offer per order. Every claim also locks the order before assignment. |
+| [Can a rider exceed capacity?](#data-model) | Each pending or accepted offer occupies one numbered slot. A second unique index prevents two active offers from sharing it. |
+| [What if a claim arrives late?](#deadlines-and-reassignment) | PostgreSQL checks its clock after acquiring the lock. An expired offer returns `409`, even before the next worker runs. |
+| [How do GPS writes scale?](#location-and-routing) | Each ping replaces one rider’s latest point. A spatial index narrows the search before exact distance checks. |
 
-Three rules guide the design.
-
-1. A ready order has at most one live offer or assignment.
-2. A pending offer already occupies capacity. A rider cannot accept more orders than there are slots.
-3. An offer expires according to the database clock. A late worker cannot grant extra time.
+[Runtime](#runtime-topology) · [Order states](#state-and-ownership) · [Tracking](#live-tracking) · [Support](#support-and-delay-classification) · [Trade-offs](#trade-offs) · [Capacity and tests](#capacity-and-verification)
 
 ## Runtime topology
 
-Tomato is a modular TypeScript service. The native process and the Vercel functions share the same order, payment, dispatch and tracking code.
+Tomato is a modular TypeScript service. The [Fastify application](src/app.ts) handles HTTP, permissions, location updates and tracking. Both deployment modes use the same [worker](src/dispatch/worker.ts) and PostgreSQL tables. **Only the worker searches for a rider.**
 
 ```mermaid
 flowchart TB
-    Customer[Customer] -->|Orders and support| API[Fastify API]
-    Kitchen[Restaurant] -->|Status changes| API
-    Provider[Payment provider] -->|Signed webhook| API
-    Rider[Rider] -->|GPS, inbox and claims| API
-    API -->|Transactions| DB[(PostgreSQL)]
-    API -->|Vercel only| Q[Vercel Queues]
-    Q -->|Order ID| Worker[Dispatch worker]
-    Worker -->|Due jobs and reservations| DB
-    Worker -->|Delayed follow-up on Vercel| Q
-    DB -->|Authorized snapshot| SSE[Tracking gateway]
-    SSE -->|Status, position and ETA| Customer
-    API -->|Question| Tools[Support tools]
-    Tools -->|Scoped read| DB
+    Apps[Customer, restaurant and rider] -->|JWT| API[Fastify API]
+    Pay[Payment provider] -->|Signed body| API
+    API -->|Orders, GPS and claims| DB[(PostgreSQL)]
+    API -->|Publish order ID on Vercel| Q[Vercel Queues]
+    Q -->|Wake worker| W[Dispatch worker]
+    W -->|Claim job and reserve slot| DB
+    W -->|Schedule next wake-up| Q
+    API --> Tools[Support tools]
+    Tools -->|Read authorized order| DB
+    DB -->|Current snapshot| SSE[Tracking gateway]
+    SSE -->|SSE| C[Order owner or admin]
 ```
+
+The queue carries an order ID. PostgreSQL stores the job, attempt count and deadline. On Docker, worker loops read the due jobs directly. On Vercel, a callback checks the same table for the specified order.
 
 | Concern | Native Node or Docker | Vercel |
 | --- | --- | --- |
@@ -42,7 +43,7 @@ flowchart TB
 | Database connections | Pool of up to 24 plus the listener | Pool of up to eight per warm function instance. Transaction pooling is supported. |
 | Migration timing | Before accepting connections | First readiness probe, data request or worker invocation. Concurrent requests share initialization. |
 
-The [application factory](src/app.ts) wires the same routes in both profiles. The [hosted runtime](src/hosting/vercel.ts) shares its pool across warm invocations. The [deployment config](vercel.json) keeps queue callbacks out of the Fastify rewrite. See the [runbook](docs/operations.md#deploy-on-vercel) for setup and rollout.
+The [hosted runtime](src/hosting/vercel.ts) shares a pool within each warm instance. The [deployment config](vercel.json) routes `/api/dispatch` to the queue consumer separately from public requests. See the [Vercel runbook](docs/operations.md#deploy-on-vercel) for rollout and recovery.
 
 ## State and ownership
 
@@ -75,7 +76,7 @@ The diagram shows ordinary actors. An admin may perform the same transitions und
 - **Expiry** changes the offer to `EXPIRED`. The order stays eligible for a new offer with a new ID.
 - **Cancellation or delivery** changes the active offer to `CANCELLED` or `COMPLETED` and releases its slot. Cancellation closes at pickup.
 
-### Data model
+## Data model
 
 ```mermaid
 erDiagram
@@ -94,6 +95,17 @@ erDiagram
 ```
 
 The three relationships from `actors` to `orders` correspond to `customer_id`, `restaurant_id` and the optional `rider_id`. A slot can appear in many historical offers. Only one can be pending or accepted at a time.
+
+### What changes in one transaction
+
+| Operation | Atomic changes |
+| --- | --- |
+| Place | Insert the order and its first history row. A retry reads the existing order. |
+| Confirm payment | Insert one provider receipt and set `paid_at`. |
+| Mark ready | Change status, append history and create a job. On Vercel the API also waits for queue publication before committing. |
+| Reserve | Lock a free slot, create a pending offer and set the job’s next due time to the offer expiry. |
+| Claim | Accept the offer, set the assigned rider and delete the job. No order status change occurs. |
+| Cancel or deliver | Change status, append history, close any active offer and remove the job if present. |
 
 ### Persistent invariants
 
@@ -120,38 +132,33 @@ The [webhook](src/payments.ts) verifies the signature against the original reque
 
 ### From READY to an accepted offer
 
+This sequence follows one successful hosted delivery up to assignment. The native worker starts at the due-job check after the API commits.
+
 ```mermaid
 sequenceDiagram
-    participant K as Restaurant
+    autonumber
     participant A as Order API
     participant D as PostgreSQL
     participant Q as Vercel Queues
     participant W as Worker
     participant R as Rider
-    K->>A: Set READY
-    A->>D: Begin, lock order, write READY, history and job
-    opt Vercel deployment
-        A->>Q: Publish order ID
-        Q-->>A: Accepted for delivery
-    end
-    A->>D: Commit
-    A-->>K: READY snapshot
-    alt Vercel deployment
-        Q->>W: Wake for order ID
-    else Native deployment
-        W->>D: Poll for a due job
-    end
-    W->>D: Lock order, due job and nearest free slot
-    W->>D: Insert pending offer and set next due time
-    R->>A: Read inbox and accept offer
-    A->>D: Lock order and check offer deadline and GPS
-    A->>D: Commit assignment and remove job
-    A-->>R: READY with rider ID
+    A->>D: Lock order, write READY, history and job
+    A->>Q: Publish order ID
+    Q-->>A: Publication acknowledged
+    A->>D: Commit READY
+    Q->>W: Deliver order ID
+    W->>D: Lock order, due job and eligible slot
+    W->>D: Commit offer and job deadline
+    W->>Q: Schedule a check at expiry
+    R->>A: Read offers and claim one
+    A->>D: Lock order, check deadline and GPS
+    A->>D: Commit assignment and delete job
+    A-->>R: READY with assigned rider
 ```
 
-The diagram shows the successful path. The HTTP handler never searches for a rider. Native workers discover jobs after commit. On Vercel the API publishes while holding the order lock. If a consumer arrives early, it waits for that lock and reads the job in a fresh statement. If publication fails, the transaction rolls back and the API returns `503 QUEUE_UNAVAILABLE`.
+The [order service](src/orders/service.ts) holds the order lock during publication. An early consumer waits for the lock, then reads the job in a fresh statement. A failed initial publish rolls back `READY`, the history row and the job. The API returns `503 QUEUE_UNAVAILABLE`.
 
-PostgreSQL and the queue do not share a distributed transaction. A message can outlive a rollback. The worker checks the committed order and job before acting. If an HTTP response is lost, read the order before retrying a transition.
+PostgreSQL and the queue commit independently. A message can survive a rollback. If the callback finds no committed job, it stops. If the API response is lost, read the current order before retrying the transition.
 
 ### Where competing requests serialize
 
@@ -175,13 +182,23 @@ CREATE UNIQUE INDEX one_load_per_slot ON offers(rider_id,slot)
 
 [Acceptance](src/dispatch/service.ts) checks the offer's owner, locks the order and conditionally updates a pending, unexpired offer for an online rider. The offer update, rider assignment and job removal commit together.
 
+### Duplicate messages and failures
+
+| Failure point | What happens next |
+| --- | --- |
+| Two callbacks arrive for the same order | The first reservation moves `due_at` to `expires_at`. An early duplicate sees no due job and cannot reset the 30-second clock. |
+| The slot is taken between search and insert | `ON CONFLICT DO NOTHING` prevents a second reservation. The worker records a retry in the job. A processed job can still be waiting for a slot. |
+| The worker commits an offer but fails to schedule the next message | The [queue callback](api/dispatch.ts) retries on error with a delay capped at 60 seconds. Redelivery reads the original deadline. Follow-ups reuse a key derived from the incoming message ID. |
+| A delayed message arrives after acceptance or cancellation | The job is gone. The worker schedules nothing further. |
+| Queue delivery stops for an extended period | Inspect [overdue jobs](docs/operations.md#observe-and-troubleshoot). Republish affected order IDs after recovery or drain due jobs with a native worker. |
+
 ## Deadlines and reassignment
 
 The offer's 30-second window starts when PostgreSQL creates the reservation. The worker stores `expires_at` as the job's next `due_at`. The inbox hides expired offers. The acceptance update requires `expires_at > clock_timestamp()` after obtaining the order lock, so a request that arrived early can still lose while waiting.
 
 | Time relative to the offer | Example with two eligible riders |
 | --- | --- |
-| 0 s | Rider A receives the first offer. Its slot is occupied. |
+| 0 s | PostgreSQL creates the offer for rider A and reserves one slot. Inbox polling uses part of the window. |
 | 29.9 s | A claim reaches the API but another transaction holds the order lock. |
 | 30.0 s | The first offer becomes invalid. Even if the worker is late, the inbox hides it. |
 | 30.1 s | The lock becomes available. A's claim fails with `409`. |
@@ -191,9 +208,7 @@ An expired offer can occupy its slot until the worker records expiry. A delayed 
 
 The worker prefers the nearest rider who has not timed out on this order. A rider who timed out is ineligible for that order for 60 seconds. When all eligible riders have been tried, the worker prioritizes the oldest timeout and uses distance to break ties.
 
-- **Native retries.** An empty search reschedules the job after 250 ms, 500 ms, one second, then two seconds. A lost reservation race schedules a 25 ms retry. Actual processing also depends on worker availability.
-- **Vercel retries.** The [scheduler](src/dispatch/scheduled.ts) reads the committed deadline and schedules a delayed message with a minimum one-second delay. Empty searches back off to 10 seconds after 30 attempts and 60 seconds after 120. Creating an offer resets the attempt count. Follow-up messages use an idempotency key derived from the incoming message ID.
-- **Recovery.** Acceptance and cancellation delete the job. A duplicate callback that finds no job stops. After a prolonged outage, inspect overdue rows and queue delivery history. If a wake-up was lost, republish that order ID or drain due work with a native worker. [Recovery queries](docs/operations.md#observe-and-troubleshoot) identify overdue work and capacity violations.
+**Retry timing.** An empty search sets the next database deadline 250 ms, 500 ms, one second and then two seconds ahead. A lost slot insert schedules a 25 ms retry. Native loops pick up due jobs as workers become available. The [Vercel scheduler](src/dispatch/scheduled.ts) rounds the remaining time up to whole seconds, with a minimum of one second. After 30 unsuccessful attempts the minimum becomes 10 seconds and after 120 it becomes 60 seconds. A reservation resets the counter.
 
 ## Location and routing
 
@@ -216,7 +231,9 @@ stop_seconds   = 90 for a pickup, 30 for a drop-off
 ETA            = sum of travel_seconds + stop_seconds through this order's drop-off
 ```
 
-The model assumes 18 km/h and a 25% detour allowance. It has no live traffic feed. The customer sees only the ETA for their drop-off. Route changes can alter the ETA for another order sharing the rider. Delivery returns zero. Cancellation or missing GPS returns `null`.
+**Worked example.** A rider at the restaurant accepts a single order with a drop-off 1,000 metres away. Pickup adds 90 seconds. Travel takes 250 seconds and the handoff adds 30. The initial ETA is **370 seconds**. After pickup, with the rider still at the restaurant, the ETA is **280 seconds**.
+
+The model assumes 18 km/h and a 25% detour allowance. It has no traffic feed. A second order can change both ETAs. Each customer sees only the ETA for their own drop-off. Delivery returns zero. Cancellation, an unassigned order or missing fresh GPS returns `null`.
 
 ## Live tracking
 
@@ -227,26 +244,31 @@ The [SSE gateway](src/tracking.ts) authorizes the owning customer or an admin an
 | Transaction commits | Native processes use order IDs from PostgreSQL notifications to refresh subscribers. A heartbeat refresh and listener reconnect recover missed updates. |
 | Serverless stream is open | A 750 ms poll reads fresh state because transaction pooling cannot preserve a listener session. |
 | No GPS ping arrives | A timer refreshes at the last position's expiry. Stale coordinates and ETA disappear even without a notification. |
-| Several updates arrive together | A stream serializes reads, combines pending refreshes and suppresses identical snapshots. Intermediate states may coalesce. |
+| Several updates arrive together | A stream allows one read in flight. Further triggers set a flag for another read instead of queuing a query per tick. It suppresses identical snapshots. Intermediate states may coalesce. |
 | Terminal order, expired JWT or slow reader | The stream closes. Terminal states suppress GPS. A client with a valid token can reconnect for the latest snapshot. |
 
 Clients receive 10-second heartbeat comments. On Vercel, reconnect after the 270-second stream budget while the order remains active. A reconnect returns current state. There is no historical frame replay. Use a streaming client that can send the bearer header, such as the [demo client](scripts/demo.ts).
 
 ## Support and delay classification
 
-The [router](src/support/router.ts) maps the question to one of two read-only tools. A small local text classifier works offline. With `OPENAI_API_KEY` configured, the server first checks ownership and sends the question to the optional model for tool selection. The local router handles errors, unrecognized tool names or a three-second timeout.
+For “Why is it late?”, the customer supplies an order ID and a question. The server supplies the identity from the JWT. The response carries `tool`, `order_id`, `status`, `eta_seconds`, `delay_reason` and `answer`.
 
-The API supplies the authenticated actor and requested order ID. Both `track_order` and `explain_delay` fetch current data. The [response builder](src/support/routes.ts) produces the wording from the observed state, position and ETA. It cannot infer traffic, rider behavior or restaurant conditions from elapsed time alone.
+1. **Choose a tool.** The [local classifier](src/support/router.ts) scores English words against tracking and delay examples. Unknown words have zero weight. A tie selects `track_order`. When `OPENAI_API_KEY` is configured, the server first checks ownership, then sends the question to the model for tool selection. Errors, an unrecognized tool or a three-second timeout trigger local selection.
+2. **Read the order.** Both `track_order` and `explain_delay` read a fresh [authorized snapshot](src/orders/view.ts) after tool selection. The tool cannot change the caller or order ID. When a model is enabled, this second read captures updates made while the model was responding.
+3. **Report the evidence.** The [response builder](src/support/routes.ts) uses order data and the rules below. A stale position means the service lacks a recent ping. The cause remains unknown.
 
-| Evidence | Classification |
-| --- | --- |
-| Payment missing or restaurant acceptance pending | `AWAITING_PAYMENT` or `AWAITING_RESTAURANT` |
-| At least 15 minutes since restaurant acceptance | `LONG_PREPARATION` |
-| At least 30 seconds ready with no assigned rider | `DISPATCH_WAIT` |
-| Assigned rider has no fresh GPS | `RIDER_OFFLINE` |
-| At least 10 minutes since assignment without pickup, with fresh GPS | `PICKUP_WAIT` |
-| At least 30 minutes since pickup, with fresh GPS | `LONG_TRANSIT` |
-| Delivered or cancelled | `CLOSED` |
+The first matching row applies. The classifier measures elapsed time since the order’s `updated_at`. Assignment updates that timestamp. GPS pings update a separate table.
+
+| Order evidence | Normal result | Result at the threshold |
+| --- | --- | --- |
+| Delivered or cancelled | `CLOSED` | — |
+| Payment missing | `AWAITING_PAYMENT` | — |
+| Paid and still placed | `AWAITING_RESTAURANT` | — |
+| Accepted, food still being prepared | `PREPARING` | 15 min → `LONG_PREPARATION` |
+| Ready without a rider | `MATCHING_RIDER` | 30 s → `DISPATCH_WAIT` |
+| Assigned without fresh GPS | `RIDER_OFFLINE` | — |
+| Ready with fresh rider GPS | `AWAITING_PICKUP` | 10 min → `PICKUP_WAIT` |
+| Picked up with fresh rider GPS | `IN_TRANSIT` | 30 min → `LONG_TRANSIT` |
 
 The admin delay endpoint uses the same rules. The [support quota](src/support/quota.ts) serializes updates to one counter per actor, so requests across instances share 60 questions per minute. General HTTP and evaluation limits are per instance.
 
@@ -254,20 +276,23 @@ The admin delay endpoint uses the same rules. The [support quota](src/support/qu
 
 | Decision | Benefit | Cost and when to revisit |
 | --- | --- | --- |
+| Share order and dispatch tables in one service | One transaction records readiness, history and a job. Workers scale separately on Vercel. | Publishing while holding a lock adds queue latency to the request. Monitor lock waits. A transactional outbox with a relay could decouple publication if needed. |
 | Keep rider positions and reservations in PostgreSQL | A worker can check freshness and reserve a slot in one transaction. | Each moving rider updates a spatial index. Measure write latency and index churn before introducing a separate location store. |
-| Reserve capacity when issuing an offer | A rider can accept every outstanding offer without exceeding capacity. | An unanswered offer can hold a slot for 30 seconds. Monitor expiry rates and time to the next rider. |
+| Reserve capacity when issuing an offer | Even if every pending offer is accepted, the rider stays within capacity. | An unanswered offer can hold a slot for 30 seconds. Monitor expiry rates and time to the next rider. |
 | Poll snapshots for Vercel streams | A reconnect can recover current state without a dedicated database listener. | Read volume grows with open streams. Measure reads per second and pool wait time before moving to a persistent delivery gateway. |
 | Compute ETA from the ordered stops | Both customers and the rider see the same route estimate. | Traffic and road restrictions can change arrival times. Compare predictions with actual delivery timestamps before adding a routing provider. |
 
 ## Capacity and verification
 
-At 50,000 orders a day the mean is about 0.58 orders per second. The peaks, number of online riders and simultaneous tracking streams drive resource needs.
+At **50,000 orders a day**, average arrival is about **0.58 orders per second**. Capacity planning also needs the peak arrival rate, the number of online riders and the number of concurrent streams.
 
 | Load source | Example | What to monitor |
 | --- | --- | --- |
 | GPS | 1,000 active riders at five-second intervals produce about 200 upserts per second. | Write latency, GiST maintenance and autovacuum |
 | Tracking | 750 open Vercel streams imply about 1,000 scheduled reads per second before additional refreshes. | Pool wait, read duration and concurrent function count |
 | Dispatch | 100 riders at capacity two can reserve at most 200 loads at once. The rest of a 300-order burst must wait for slots. | Oldest due job, retries, time to acceptance and expired offers |
+
+The [hosted simulation](README.md#measured-on-vercel) tests short bursts and paced delivery with a five-second simulated trip. At two slots per rider, 100 riders can carry 200 simultaneous orders. Delivering 300 in that workload depends on releasing and reusing slots. To assess a full day, measure peak traffic with realistic trip durations, reconnecting subscribers and a backlog during recovery.
 
 The public deployment is an isolated evaluation environment. It uses synthetic actors, a known test signing secret and customer-supplied totals. Before a commercial rollout, address pricing, identity, refunds, data retention and peak-load testing. See [deployment boundaries](docs/operations.md#deployment-boundaries).
 
@@ -276,6 +301,7 @@ The public deployment is an isolated evaluation environment. It uses synthetic a
 | State transitions, route planning and tool choice | [Domain suite](tests/domain.test.ts) |
 | Concurrency, real expiry, cancellation, replay and SSE | [PostgreSQL integration suite](tests/api.test.ts) |
 | Hosted HTTP entry point and streamed delivery | [Hosted test](tests/hosted.test.ts) with a local queue transport |
+| Startup recovery and simulator isolation | [Cold start](tests/startup.test.ts) and [unrelated offer rejection](tests/simulator.test.ts) |
 | Cross-process assignment and database audit | [Two-process test](tests/replicas.ts) |
 | End-to-end throughput, duplicate accepts and customer reads | [Simulator](scripts/simulate.ts) and [measured results](README.md#measured-on-vercel) |
 
