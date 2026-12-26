@@ -233,6 +233,7 @@ The developer supplied the brief, chose the deployment target and requested repe
 | 22 Dec 2026 | Adapted the worker to Vercel Queues, fixed dispatch publication and shared support quotas, and handled empty acceptance requests. | Tested signed payments, delayed offers and streaming on Vercel. Ran the [paced and burst simulations](#measured-on-vercel). |
 | 23 Dec 2026 | Documented test access and architecture. Added regression tests for a shared payment event, a late rider racing a replacement, and the evaluation quota. Isolated each test's server state. | Checked a clean clone and the live OpenAPI contract. Repeated the paced simulation and verified all 300 customer reads. |
 | 24 Dec 2026 | Fixed the simulator so it checks ownership before sending a claim and stops pending work on failure. Added tests for a hosted restart and a model outage during cancellation. | Replayed an unrelated offer against a local test server and confirmed zero claim requests. Ran a paced Vercel simulation and a separate mixed load test on local PostgreSQL. |
+| 26 Dec 2026 | Added recovery tests for delayed queue messages and pooled tracking. | Simulated a failed follow-up after reservation and verified that retry preserved the original expiry. Held the only database connection through multiple tracking polls and verified one waiting refresh and a final cancellation event. |
 
 **AI in the running service.** The [question classifier](src/support/router.ts) selects `track_order` or `explain_delay`. The [server](src/support/routes.ts) checks ownership and reads the actual order. The public evaluation uses the local classifier. The optional remote model path was tested with a simulated provider response.
 
@@ -242,7 +243,7 @@ Run the checks from the repository root after starting Compose. The test suites 
 
 | Command | What it verifies |
 | --- | --- |
-| `npm run check` | Biome, strict TypeScript and 42 [automated tests](tests) covering the domain, HTTP API, simulator and hosted entry point. |
+| `npm run check` | Biome, strict TypeScript and 44 [automated tests](tests) covering the domain, HTTP API, simulator and hosted entry point. |
 | `npm run test:replicas` | Two processes serving alternating requests. Audits 501 deliveries, receipts, histories, offers and remaining jobs. |
 | `npm run simulate` | Default workload of 200 orders and 100 moving riders. |
 | `npm run simulate -- 300 100` | Burst with up to 20 concurrent order producers and 400 ms inbox polling. |
@@ -260,7 +261,8 @@ These December 2026 runs targeted [server revision 2b75251](https://github.com/S
 | 22 Dec | Burst | 300 / 300 | 20.507 s | 0.863 s / 2.850 s | 300 | 2 |
 | 23 Dec | Paced | 300 / 300 | 112.997 s | 1.077 s / 1.543 s | 300 | 2 |
 | 24 Dec | Paced | 300 / 300 | 113.433 s | 1.110 s / 1.584 s | 300 | 2 |
+| 26 Dec | Paced | 300 / 300 | 112.344 s | 1.151 s / 1.975 s | 300 | 2 |
 
-Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 1,200 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
+Latency includes the `READY` request, inbox polling and both claim responses. After the timed runs, all 1,500 customer reads matched the order ID, total, payment, rider, delivery status and zero remaining ETA. These short workloads measure dispatch under contention. Sustained capacity at 50,000 orders per day requires a longer test with representative peaks and concurrent streams.
 
 [Architecture](ARCHITECTURE.md) · [Configuration](docs/operations.md#configuration) · [CI workflow](.github/workflows/ci.yml) · [Apache License 2.0](LICENSE)

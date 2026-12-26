@@ -548,6 +548,48 @@ test('duplicate queue callbacks target one order, preserve expiry and stop after
   assert.deepEqual((await pool.query('SELECT order_id FROM dispatch_jobs')).rows, [{ order_id: other }]);
 });
 
+test('retrying a failed queue follow-up preserves the reservation and its original deadline', async () => {
+  const f = await seed();
+  await ping(f.second, near.lat + 0.01);
+  const id = await ready(f);
+  const calls: Parameters<Publish>[] = [];
+  const deliver = () =>
+    dispatchScheduled(pool, settings, id, 'delivery-1', async (...args) => {
+      calls.push(args);
+      if (calls.length === 1) throw new Error('Follow-up unavailable');
+    });
+
+  // The reservation commits before the queue receives the delayed follow-up.
+  await assert.rejects(deliver(), /Follow-up unavailable/);
+  const initial = await only(f.first);
+  const reservation = async () =>
+    (
+      await pool.query(
+        `SELECT o.id, o.expires_at::text, j.due_at::text
+         FROM offers o JOIN dispatch_jobs j ON j.order_id=o.order_id
+        WHERE o.order_id=$1 AND o.state='PENDING'`,
+        [id],
+      )
+    ).rows;
+  const before = await reservation();
+  assert.equal(before.length, 1);
+  assert.equal(before[0].id, initial.offer_id);
+  assert.equal(before[0].due_at, before[0].expires_at);
+
+  await deliver();
+  assert.deepEqual(await reservation(), before);
+  assert.equal(calls.length, 2);
+  for (const [key, delay, dedup] of calls) {
+    assert.equal(key, id);
+    assert.ok(delay > 0 && delay <= 30);
+    assert.equal(dedup, 'follow-delivery-1');
+  }
+  assert.equal((await accept(f.first, initial)).statusCode, 200);
+  await deliver();
+  assert.equal(calls.length, 2, 'Completed dispatch must not schedule another message');
+  assert.deepEqual(await offers(f.second), []);
+});
+
 test('pooled SSE refreshes without LISTEN, closes on budget and resumes from current state', async (t) => {
   const f = await seed();
   const { id } = (await create(f)).json<Order>();
@@ -571,6 +613,53 @@ test('pooled SSE refreshes without LISTEN, closes on budget and resumes from cur
   const latest = await (await connect()).text();
   assert.match(latest, /"status":"CANCELLED"/);
   assert.doesNotMatch(latest, /"status":"PLACED"/);
+});
+
+test('a pooled tracking stream queues one refresh under contention and catches up after release', async (t) => {
+  const f = await seed();
+  const id = await ready(f);
+  const limited = database(settings.url, 1);
+  const app = await build(settings, limited, false, {
+    streamLifetimeMs: 10000,
+    enqueue: async () => {},
+  });
+  t.after(async () => {
+    await app.close();
+    await limited.end();
+  });
+  const base = await app.listen({ host: '127.0.0.1', port: 0 });
+  const stream = await fetch(`${base}/api/orders/${id}/track`, {
+    headers: { authorization: `Bearer ${f.customer.token}` },
+    signal: AbortSignal.timeout(8000),
+  });
+  assert.equal(stream.status, 200);
+  // Keep the only connection busy across multiple 750 ms ticks. A separate
+  // API instance commits a cancellation while the stream is waiting.
+  const blocker = await limited.connect();
+  try {
+    const deadline = Date.now() + 2500;
+    while (!limited.waitingCount) {
+      assert.ok(Date.now() < deadline, 'Expected a pooled refresh to wait');
+      await pause(20);
+    }
+    assert.equal((await status(id, f.restaurant, 'CANCELLED')).statusCode, 200);
+    await pause(850);
+    assert.equal(limited.waitingCount, 1);
+  } finally {
+    blocker.release();
+  }
+  const frames = (await stream.text())
+    .split('\n\n')
+    .filter((frame) => frame.startsWith('data: '))
+    .map((frame) => JSON.parse(frame.slice(6)) as Order);
+  assert.deepEqual(
+    frames.map((row) => [row.id, row.status]),
+    [
+      [id, 'READY'],
+      [id, 'CANCELLED'],
+    ],
+  );
+  assert.equal(limited.waitingCount, 0);
 });
 
 test('20 racing creates share one order and reject payload drift', async () => {
